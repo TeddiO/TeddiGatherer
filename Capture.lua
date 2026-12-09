@@ -1,0 +1,453 @@
+local addonName, addon = ...
+local readable, number = addon.readable, addon.number
+local frame = CreateFrame("Frame")
+
+local spells = {
+    [2575] = "MINING", [2576] = "MINING", [3564] = "MINING", [10248] = "MINING",
+    [471013] = "MINING",
+    [2366] = "HERBALISM", [2368] = "HERBALISM", [3570] = "HERBALISM", [11993] = "HERBALISM",
+    [471022] = "HERBALISM",
+}
+
+local resources = {
+    MINING = {
+        [2770] = true, [2771] = true, [2772] = true, [2775] = true, [2776] = true,
+        [3858] = true, [7911] = true, [10620] = true, [11370] = true,
+    },
+    HERBALISM = {
+        [765] = true, [785] = true, [2447] = true, [2449] = true, [2450] = true,
+        [2452] = true, [2453] = true, [3355] = true, [3356] = true, [3357] = true,
+        [3358] = true, [3369] = true, [3818] = true, [3819] = true, [3820] = true,
+        [3821] = true, [4625] = true, [8153] = true, [8831] = true, [8836] = true,
+        [8838] = true, [8839] = true, [8845] = true, [8846] = true, [13463] = true,
+        [13464] = true, [13465] = true, [13466] = true, [13467] = true, [13468] = true,
+    },
+}
+
+local anchors = { 2575, 471013, 2366, 471022 }
+
+local function profession(spellID)
+    if not number(spellID) then
+        return
+    end
+
+    if spells[spellID] ~= nil then
+        return spells[spellID]
+    end
+
+    local name = C_Spell.GetSpellName(spellID)
+
+    if not readable(name) or not name then
+        return
+    end
+
+    local haveMining, haveHerbalism
+
+    for _, anchor in ipairs(anchors) do
+        local anchorName = C_Spell.GetSpellName(anchor)
+
+        if readable(anchorName) and anchorName then
+            if name == anchorName then
+                spells[spellID] = spells[anchor]
+                return spells[anchor]
+            end
+
+            if spells[anchor] == "MINING" then
+                haveMining = true
+            else
+                haveHerbalism = true
+            end
+        end
+    end
+
+    if haveMining and haveHerbalism then
+        spells[spellID] = false
+    end
+end
+
+local pending, completed, lastSource, lastMap, lastNode
+local enteredWorld
+
+local function start(guid, spellID)
+    local kind = profession(spellID)
+
+    if not kind then
+        return
+    end
+
+    local mapID = C_Map.GetBestMapForUnit("player")
+
+    if not number(mapID) or mapID <= 0 then
+        return
+    end
+
+    local x, y = addon.playerPosition(mapID)
+
+    if x then
+        return { guid = guid, mapID = mapID, x = x, y = y, at = GetTime(), kind = kind }
+    end
+end
+
+-- A vignette with the same object GUID can supply the vein's position directly.
+local function locateSource(source, mapID)
+    if not source or not C_VignetteInfo then
+        return
+    end
+
+    local vignettes = C_VignetteInfo.GetVignettes()
+
+    if not readable(vignettes) or not vignettes then
+        return
+    end
+
+    for _, guid in ipairs(vignettes) do
+        if readable(guid) then
+            local info = C_VignetteInfo.GetVignetteInfo(guid)
+
+            if readable(info) and info and readable(info.objectGUID) and info.objectGUID == source then
+                local pos = C_VignetteInfo.GetVignettePosition(guid, mapID)
+
+                if readable(pos) and pos and addon.validPosition(pos.x, pos.y) then
+                    local name = readable(info.name) and info.name or nil
+
+                    return pos.x, pos.y, name
+                end
+            end
+        end
+    end
+end
+
+local function readSources(source, ...)
+    for i = 1, select("#", ...), 2 do
+        local guid = select(i, ...)
+
+        if readable(guid) and type(guid) == "string" then
+            if not guid:match("^GameObject%-") or (source and source ~= guid) then
+                return false
+            end
+
+            source = guid
+        end
+    end
+
+    return source
+end
+
+local function commit()
+    local cast = pending
+
+    if not cast or not cast.succeeded or not cast.loot then
+        return
+    end
+
+    pending, completed = nil, cast.guid
+    if GetTime() - cast.at > 7 then
+        return
+    end
+
+    local mapID = C_Map.GetBestMapForUnit("player")
+
+    if not number(mapID) or mapID ~= cast.mapID then
+        return
+    end
+
+    local x, y = addon.playerPosition(mapID)
+
+    if not x then
+        return
+    end
+
+    local width, height = addon.mapSize(mapID)
+
+    if width then
+        local east, south = (x - cast.x) * width, (y - cast.y) * height
+
+        if east * east + south * south > 25 * 25 then
+            return
+        end
+    end
+
+    local source = cast.loot.source
+    local priorNode = source and source == lastSource and mapID == lastMap and lastNode or nil
+    local objectID = source and tonumber(source:match("^GameObject%-%d+%-%d+%-%d+%-%d+%-(%d+)%-"))
+
+    lastNode = addon.record(
+        mapID,
+        cast.loot.x or cast.x,
+        cast.loot.y or cast.y,
+        cast.kind,
+        cast.loot.itemID,
+        objectID,
+        cast.loot.x ~= nil,
+        cast.loot.name,
+        priorNode
+    )
+    lastSource, lastMap = source, mapID
+    addon.refreshMaps()
+end
+
+local function loot()
+    local cast = pending
+
+    if not cast or GetTime() - cast.at > 7 then
+        return
+    end
+
+    local count = GetNumLootItems()
+
+    if not number(count) then
+        return
+    end
+
+    local itemID, source
+
+    for slot = 1, count do
+        local slotType = GetLootSlotType(slot)
+
+        if number(slotType) and slotType == Enum.LootSlotType.Item then
+            source = readSources(source, GetLootSourceInfo(slot))
+            if source == false then
+                pending = nil
+                return
+            end
+
+            local link = GetLootSlotLink(slot)
+            local id = readable(link) and type(link) == "string" and tonumber(link:match("item:(%d+)"))
+
+            if id and resources[cast.kind][id] then
+                itemID = id
+            end
+        end
+    end
+
+    if not source and not itemID then
+        return
+    end
+
+    local x, y, name = locateSource(source, cast.mapID)
+
+    cast.loot = { source = source, itemID = itemID, x = x, y = y, name = name }
+    commit()
+end
+
+local function setDisplay(key)
+    addon.settings[key] = addon.settings[key] == false
+    print("TeddiGatherer " .. key .. (addon.settings[key] and " on" or " off"))
+end
+
+local commandHelp = {
+    { "/tg all", "Show all gathering pins" },
+    { "/tg mining", "Show mining pins only" },
+    { "/tg herbalism", "Show herb pins only" },
+    { "/tg minimap", "Toggle minimap pins" },
+    { "/tg world", "Toggle world map pins" },
+    { "/tg clusters", "Toggle world map clusters" },
+    { "/tg trail", "Toggle breadcrumbs" },
+    { "/tg trail <1–30>", "Set breadcrumb duration in minutes" },
+    { "/tg opacity <10–100>", "Set pin opacity in percent" },
+    { "/tg recent <0–60>", "Set gray pin duration in minutes (0 turns it off)" },
+    { "/tg mined <0–60>", "Set amber checkmark duration in minutes (0 turns it off)" },
+    { "/tg import", "Import locations from Gatherer" },
+    { "/tg status", "Show saved location and visible pin counts" },
+}
+
+local function command(message)
+    local verb, arg = message:lower():match("^%s*(%S*)%s*(.-)%s*$")
+
+    if verb == "status" then
+        addon.mapStatus()
+        return
+
+    elseif verb == "import" then
+        local added = addon.import(GathererDB)
+
+        print(added and ("TeddiGatherer imported " .. added .. " new Gatherer locations.")
+            or "Enable Gatherer for this login to import its latest saved locations.")
+
+    elseif verb == "trail" and arg ~= "" then
+        local minutes = tonumber(arg)
+
+        if not minutes or minutes < 1 or minutes > 30 then
+            print("Use /tg trail 1–30 to set how many minutes of breadcrumbs to show.")
+            return
+        end
+
+        addon.settings.trailMinutes, addon.settings.trail = minutes, true
+        print("TeddiGatherer shows the last " .. minutes .. " min of breadcrumbs.")
+
+    elseif verb == "minimap" or verb == "world" or verb == "trail" or verb == "clusters" then
+        setDisplay(verb)
+
+    elseif verb == "mining" or verb == "herbalism" or verb == "all" then
+        addon.settings.filter = verb ~= "all" and verb:upper() or nil
+        print("TeddiGatherer showing " .. verb .. " locations.")
+
+    elseif verb == "opacity" and tonumber(arg) and tonumber(arg) >= 10 and tonumber(arg) <= 100 then
+        addon.settings.opacity = tonumber(arg) / 100
+        print("TeddiGatherer opacity " .. arg .. "%")
+
+    elseif verb == "recent" and tonumber(arg) and tonumber(arg) >= 0 and tonumber(arg) <= 60 then
+        addon.settings.recentMinutes = tonumber(arg)
+        print("TeddiGatherer recent passes " .. (tonumber(arg) == 0 and "off" or ("fade for " .. arg .. " min")))
+
+    elseif verb == "mined" then
+        local minutes = tonumber(arg)
+
+        if not number(minutes) or minutes < 0 or minutes > 60 then
+            print("Use /tg mined 0–60 to set the amber tick duration in minutes. Use 0 to hide it.")
+            return
+        end
+
+        addon.settings.minedMinutes = minutes
+        print("TeddiGatherer mined ticks " .. (minutes == 0 and "off" or ("last " .. minutes .. " min")))
+    else
+        print("|cffffd080TeddiGatherer commands|r")
+        for _, entry in ipairs(commandHelp) do
+            print(string.format("|cffffd080%s|r — %s", entry[1], entry[2]))
+        end
+
+        return
+    end
+
+    addon.revision = addon.revision + 1
+    addon.refreshMaps()
+end
+
+local function restoreSparkleSettings()
+    addon.settings.sparkles = nil
+    local previous = addon.settings.sparkleCVars
+
+    if type(previous) ~= "table" then
+        addon.settings.sparkleCVars = nil
+        return
+    end
+
+    if InCombatLockdown() then
+        frame:RegisterEvent("PLAYER_REGEN_ENABLED")
+        return
+    end
+
+    for _, name in ipairs({ "SoftTargetNameplateInteract", "SoftTargetIconGameObject" }) do
+        if previous[name] == "0" then
+            local current = C_CVar.GetCVar(name)
+
+            if readable(current) and current == "1" then
+                pcall(C_CVar.SetCVar, name, "0")
+                current = C_CVar.GetCVar(name)
+            end
+
+            if readable(current) and current ~= nil and current ~= "1" then
+                previous[name] = nil
+            end
+        end
+    end
+
+    addon.settings.sparkleCVars = next(previous) and previous or nil
+end
+
+frame:SetScript("OnEvent", function(_, event, unit, a, b, c)
+    if event == "ADDON_LOADED" then
+        if unit == addonName then
+            addon.initialize()
+            SLASH_TEDDIGATHERER1 = "/tg"
+            SLASH_TEDDIGATHERER2 = "/teddigatherer"
+            SlashCmdList.TEDDIGATHERER = command
+        elseif unit == "Gatherer" and addon.db then
+            addon.import(GathererDB)
+            if addon.active then
+                addon.refreshMaps()
+            end
+
+        elseif unit == "Blizzard_WorldMap" and addon.active then
+            addon.attachWorldMap()
+        end
+
+    elseif event == "PLAYER_LOGIN" then
+        restoreSparkleSettings()
+        addon.import(GathererDB)
+        addon.active = true
+        addon.initializeMaps()
+
+        local version = C_AddOns.GetAddOnMetadata(addonName, "Version")
+
+        print(addonName .. (version and " " .. version or "") .. " loaded.")
+
+    elseif event == "PLAYER_REGEN_ENABLED" then
+        frame:UnregisterEvent(event)
+        restoreSparkleSettings()
+
+    elseif event == "PLAYER_ENTERING_WORLD" then
+        if addon.active then
+            enteredWorld = true
+            addon.refreshRouteTracking(true)
+        end
+
+    elseif event == "SHARD_TRANSFER" then
+        if enteredWorld then
+            pending, lastSource, lastMap, lastNode = nil, nil, nil, nil
+            addon.refreshLayer()
+        end
+
+    elseif event == "MINIMAP_UPDATE_TRACKING" or event == "PLAYER_DEAD" or event == "PLAYER_ALIVE" or event == "PLAYER_UNGHOST" then
+        if addon.active then
+            addon.refreshRouteTracking()
+        end
+
+    elseif event == "ZONE_CHANGED" or event == "ZONE_CHANGED_INDOORS" or event == "ZONE_CHANGED_NEW_AREA"
+        or (event == "CVAR_UPDATE" and unit == "rotateMinimap") then
+        if addon.active then
+            addon.refreshMinimap()
+        end
+
+    elseif event == "LOOT_READY" or event == "LOOT_OPENED" then
+        loot()
+
+    elseif readable(unit) and unit == "player" then
+        if event == "UNIT_SPELLCAST_SENT" then
+            pending = readable(b) and type(b) == "string" and start(b, c) or nil
+        elseif readable(a) and type(a) == "string" then
+            if event == "UNIT_SPELLCAST_SUCCEEDED" and a ~= completed then
+                if not pending or pending.guid ~= a then
+                    pending = start(a, b)
+                end
+
+                if pending then
+                    pending.succeeded = true
+                    pending.at = GetTime()
+                    commit()
+                end
+
+            elseif event ~= "UNIT_SPELLCAST_SUCCEEDED" and pending and pending.guid == a then
+                pending = nil
+            end
+        end
+    end
+end)
+
+for _, event in ipairs({
+    "ADDON_LOADED",
+    "PLAYER_LOGIN",
+    "PLAYER_ENTERING_WORLD",
+    "ZONE_CHANGED",
+    "ZONE_CHANGED_INDOORS",
+    "ZONE_CHANGED_NEW_AREA",
+    "CVAR_UPDATE",
+    "LOOT_READY",
+    "LOOT_OPENED",
+    "UNIT_SPELLCAST_SENT",
+    "MINIMAP_UPDATE_TRACKING",
+    "PLAYER_DEAD",
+    "PLAYER_ALIVE",
+    "PLAYER_UNGHOST",
+    "SHARD_TRANSFER",
+}) do
+    frame:RegisterEvent(event)
+end
+
+for _, event in ipairs({
+    "UNIT_SPELLCAST_SUCCEEDED",
+    "UNIT_SPELLCAST_FAILED",
+    "UNIT_SPELLCAST_INTERRUPTED"
+}) do
+    frame:RegisterUnitEvent(event, "player")
+end
