@@ -1,0 +1,49 @@
+name: Release TeddiGatherer
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Publish addon if its version is new
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(sed -nE 's/^## Version:[[:blank:]]*([0-9]+\.[0-9]+\.[0-9]+)[[:space:]]*$/\1/p' TeddiGatherer.toc)"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo 'TeddiGatherer.toc must contain one version in major.minor.patch format.' >&2
+            exit 1
+          fi
+
+          tag="v$version"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists."
+            exit 0
+          fi
+
+          if tagged_commit="$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$tag" --jq '.sha' 2>/dev/null)" &&
+            [[ "$tagged_commit" != "$GITHUB_SHA" ]]; then
+            echo "Tag $tag already points to a different commit." >&2
+            exit 1
+          fi
+
+          archive="$RUNNER_TEMP/TeddiGatherer-$tag.zip"
+          git archive --format=zip --prefix=TeddiGatherer/ \
+            --output "$archive" HEAD -- '*.lua' '*.tga' '*.toc' README.md
+
+          gh release create "$tag" "$archive" \
+            --target "$GITHUB_SHA" --title "TeddiGatherer $tag" --generate-notes

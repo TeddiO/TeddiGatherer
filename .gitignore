@@ -1,0 +1,12 @@
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+.vscode/
+*.swp
+*.swo
+*.bak
+*~
+*.luac
+/dist/
+/TeddiGatherer*.zip

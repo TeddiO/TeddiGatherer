@@ -1,0 +1,280 @@
+local _, addon = ...
+
+addon.styles = {
+    MINING = { "Mining", "Diamond", 0.82, 0.20, 0.23 },
+    HERBALISM = { "Herbalism", "Ring", 0.32, 0.93, 0.47 },
+    FISHING = { "Fishing", "Ring", 0.35, 0.72, 1 },
+    TREASURE = { "Treasure", "Diamond", 1, 0.76, 0.30 },
+}
+addon.tracking = {}
+addon.mined = {}
+
+function addon.readable(value)
+    return not issecretvalue or not issecretvalue(value)
+end
+
+local readable = addon.readable
+
+function addon.number(value)
+    return readable(value) and type(value) == "number" and value > -math.huge and value < math.huge
+end
+
+local number = addon.number
+
+function addon.readTracking()
+    local mining, herbalism = false, false
+    local dead = UnitIsDeadOrGhost("player")
+
+    if readable(dead) and not dead then
+        local count = C_Minimap.GetNumTrackingTypes()
+
+        if number(count) then
+            for index = 1, count do
+                local info = C_Minimap.GetTrackingInfo(index)
+
+                if readable(info) and info and readable(info.active) and info.active and number(info.spellID) then
+                    if info.spellID == 2580 then
+                        mining = true
+                    end
+
+                    if info.spellID == 2383 then
+                        herbalism = true
+                    end
+                end
+            end
+        end
+    end
+
+    local tracking = addon.tracking
+
+    local changed = tracking.MINING ~= mining or tracking.HERBALISM ~= herbalism
+
+    tracking.MINING, tracking.HERBALISM = mining, herbalism
+    return changed
+end
+
+local function validPosition(x, y)
+    return number(x) and number(y) and x >= 0 and x <= 1 and y >= 0 and y <= 1
+end
+addon.validPosition = validPosition
+
+function addon.playerPosition(mapID)
+    local position = C_Map.GetPlayerMapPosition(mapID, "player")
+
+    if readable(position) and position and validPosition(position.x, position.y) then
+        return position.x, position.y
+    end
+end
+
+local dimensions = {}
+
+function addon.mapSize(mapID)
+    local size = dimensions[mapID]
+
+    if not size then
+        local width, height = C_Map.GetMapWorldSize(mapID)
+
+        if not number(width) or not number(height) or width <= 0 or height <= 0 then
+            return
+        end
+
+        size = { width, height }
+        dimensions[mapID] = size
+    end
+
+    return size[1], size[2]
+end
+
+function addon.initialize()
+    TeddiGathererDB = TeddiGathererDB or {}
+    local db = TeddiGathererDB
+
+    db.nodes = db.nodes or {}
+    db.imported = db.imported or {}
+    db.settings = db.settings or {}
+    db.nextID = db.nextID or 1
+    TeddiGathererRouteDB = TeddiGathererRouteDB or {}
+    local cutoff = GetServerTime() - 3600
+
+    for id, at in pairs(TeddiGathererRouteDB) do
+        if at <= cutoff then
+            TeddiGathererRouteDB[id] = nil
+        end
+    end
+
+    addon.db, addon.settings = db, db.settings
+    addon.visits = TeddiGathererRouteDB
+    addon.revision = 0
+end
+
+function addon.recent(node, now)
+    if not addon.tracking[node.kind] then
+        return false
+    end
+
+    local seconds = (addon.settings.recentMinutes or 5) * 60
+    local visited = addon.visits[node.id]
+
+    return seconds > 0 and visited ~= nil and now >= visited and now - visited < seconds
+end
+
+function addon.minedUntil(node)
+    local minedAt = addon.mined[node.id]
+    local minutes = addon.settings.minedMinutes or 5
+
+    if minedAt and minutes > 0 then
+        return minedAt + minutes * 60
+    end
+end
+
+local grids = {}
+local cellSize = 100
+local floor = math.floor
+
+local function indexNode(grid, node)
+    local column = floor(node.x * grid.width / cellSize)
+    local row = floor(node.y * grid.height / cellSize)
+
+    grid[column] = grid[column] or {}
+    local rows = grid[column]
+
+    rows[row] = rows[row] or {}
+    local bucket = rows[row]
+
+    bucket[#bucket + 1] = node
+end
+
+local function getGrid(mapID, width, height)
+    local grid = grids[mapID]
+
+    if not grid then
+        grid = { width = width, height = height }
+        for _, node in ipairs(addon.db.nodes[mapID] or {}) do
+            indexNode(grid, node)
+        end
+
+        grids[mapID] = grid
+    end
+
+    return grid
+end
+
+function addon.nearby(mapID, x, y, width, height, radius, visit)
+    local grid = getGrid(mapID, width, height)
+    local east, south = x * width, y * height
+    local radiusSquared = radius * radius
+
+    for column = floor((east - radius) / cellSize), floor((east + radius) / cellSize) do
+        local rows = grid[column]
+
+        if rows then
+            for row = floor((south - radius) / cellSize), floor((south + radius) / cellSize) do
+                local bucket = rows[row]
+
+                if bucket then
+                    for _, node in ipairs(bucket) do
+                        local dx, dy = node.x * width - east, south - node.y * height
+                        local distance = dx * dx + dy * dy
+
+                        if distance <= radiusSquared then
+                            visit(node, dx, dy, distance)
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function addNode(mapID, node)
+    node.id = addon.db.nextID
+    addon.db.nextID = node.id + 1
+    local maps = addon.db.nodes
+
+    maps[mapID] = maps[mapID] or {}
+    local nodes = maps[mapID]
+
+    nodes[#nodes + 1] = node
+    if grids[mapID] then
+        indexNode(grids[mapID], node)
+    end
+end
+
+function addon.import(source)
+    if type(source) ~= "table" or type(source.nodes) ~= "table" then
+        return
+    end
+
+    local added = 0
+
+    for mapKey, nodes in pairs(source.nodes) do
+        local mapID = tonumber(mapKey)
+
+        if number(mapID) and mapID > 0 and type(nodes) == "table" then
+            for _, old in ipairs(nodes) do
+                if type(old) == "table" and addon.styles[old.professionType] and validPosition(old.x, old.y) then
+                    local key = number(old.id) and tostring(old.id)
+                        or string.format("%d/%s/%.8f/%.8f", mapID, old.professionType, old.x, old.y)
+
+                    if not addon.db.imported[key] then
+                        addNode(mapID, {
+                            x = old.x, y = old.y, kind = old.professionType,
+                            itemID = tonumber(old.materialItemID), material = old.materialKey,
+                            gathered = tonumber(old.gatherCount) or 0, lastGather = tonumber(old.lastSeen),
+                        })
+                        addon.db.imported[key] = true
+                        added = added + 1
+                    end
+                end
+            end
+        end
+    end
+
+    if added > 0 then
+        addon.revision = addon.revision + 1
+    end
+
+    return added
+end
+
+function addon.record(mapID, x, y, kind, itemID, objectID, exact, name, priorNode)
+    local width, height = addon.mapSize(mapID)
+    local best, bestDistance = priorNode, math.huge
+
+    if not best and width then
+        addon.nearby(mapID, x, y, width, height, 11, function(node, _, _, distance)
+            local matches = node.kind == kind and (not objectID or not node.objectID or node.objectID == objectID)
+                and (not itemID or not node.itemID or node.itemID == itemID or (objectID and objectID == node.objectID))
+
+            if matches and distance < bestDistance and (not exact or not node.exact or distance <= 16) then
+                best, bestDistance = node, distance
+            end
+        end)
+    end
+
+    if not best then
+        best = { x = x, y = y, kind = kind }
+        addNode(mapID, best)
+    elseif exact and not best.exact then
+        best.x, best.y = x, y
+        grids[mapID] = nil
+    end
+
+    best.exact = best.exact or exact
+    best.itemID = best.itemID or itemID
+    best.objectID = best.objectID or objectID
+    best.name = best.name or name
+    best.gathered = (best.gathered or 0) + 1
+    best.lastGather = GetServerTime()
+
+    if kind == "MINING" then
+        addon.mined[best.id] = best.lastGather
+    end
+
+    if addon.tracking[kind] and addon.settings.recentMinutes ~= 0 then
+        addon.visits[best.id] = best.lastGather
+    end
+
+    addon.revision = addon.revision + 1
+    return best
+end
