@@ -3,7 +3,6 @@ local _, addon = ...
 addon.styles = {
     MINING = { "Mining", "Diamond", 0.82, 0.20, 0.23 },
     HERBALISM = { "Herbalism", "Ring", 0.32, 0.93, 0.47 },
-    FISHING = { "Fishing", "Ring", 0.35, 0.72, 1 },
     TREASURE = { "Treasure", "Diamond", 1, 0.76, 0.30 },
 }
 addon.tracking = {}
@@ -85,6 +84,70 @@ function addon.mapSize(mapID)
     return size[1], size[2]
 end
 
+local legacyBonusItems = {
+    [2452] = true, -- Swiftthistle
+    [8153] = true, -- Wildvine
+}
+
+local legacyBonusMaterials = {
+    SWIFTTHISTLE = 2452,
+    WILDVINE = 8153,
+}
+
+local function normalizePrimaryItem(node)
+    if node.kind ~= "HERBALISM" then
+        return
+    end
+
+    local itemID = node.itemID or legacyBonusMaterials[node.material]
+
+    if legacyBonusItems[itemID] then
+        node.bonusDrops = node.bonusDrops or {}
+        -- The old primary item shows a discovery, but its node count covers all gathers there.
+        node.bonusDrops[itemID] = node.bonusDrops[itemID] or 0
+        node.itemID, node.material = nil, nil
+    end
+end
+
+local function includeLegacyLootByPrimary(node)
+    if node.primaryLootMigrated or not node.itemID or not node.lootSamples then
+        return
+    end
+
+    local byPrimary = node.lootByPrimary or {}
+    local remainingSamples = node.lootSamples
+    local alreadyAttributed = {}
+
+    -- A sample could be present in several primary buckets. Subtract their sum to avoid counting it again.
+    for _, totals in pairs(byPrimary) do
+        remainingSamples = remainingSamples - totals.lootSamples
+
+        for dropID, count in pairs(totals.bonusDrops or {}) do
+            alreadyAttributed[dropID] = (alreadyAttributed[dropID] or 0) + count
+        end
+    end
+
+    if remainingSamples > 0 then
+        local totals = byPrimary[node.itemID] or { lootSamples = 0 }
+
+        totals.lootSamples = totals.lootSamples + remainingSamples
+
+        for dropID, count in pairs(node.bonusDrops or {}) do
+            local remainingDrops = math.min(remainingSamples, count - (alreadyAttributed[dropID] or 0))
+
+            if remainingDrops > 0 then
+                totals.bonusDrops = totals.bonusDrops or {}
+                totals.bonusDrops[dropID] = (totals.bonusDrops[dropID] or 0) + remainingDrops
+            end
+        end
+
+        byPrimary[node.itemID] = totals
+        node.lootByPrimary = byPrimary
+    end
+
+    node.primaryLootMigrated = true
+end
+
 function addon.initialize()
     TeddiGathererDB = TeddiGathererDB or {}
     local db = TeddiGathererDB
@@ -94,6 +157,14 @@ function addon.initialize()
     db.settings = db.settings or {}
     db.nextID = db.nextID or 1
     TeddiGathererRouteDB = TeddiGathererRouteDB or {}
+
+    for _, nodes in pairs(db.nodes) do
+        for _, node in ipairs(nodes) do
+            normalizePrimaryItem(node)
+            includeLegacyLootByPrimary(node)
+        end
+    end
+
     local cutoff = GetServerTime() - 3600
 
     for id, at in pairs(TeddiGathererRouteDB) do
@@ -217,11 +288,15 @@ function addon.import(source)
                         or string.format("%d/%s/%.8f/%.8f", mapID, old.professionType, old.x, old.y)
 
                     if not addon.db.imported[key] then
-                        addNode(mapID, {
+                        local node = {
                             x = old.x, y = old.y, kind = old.professionType,
                             itemID = tonumber(old.materialItemID), material = old.materialKey,
                             gathered = tonumber(old.gatherCount) or 0, lastGather = tonumber(old.lastSeen),
-                        })
+                        }
+
+                        normalizePrimaryItem(node)
+                        addNode(mapID, node)
+
                         addon.db.imported[key] = true
                         added = added + 1
                     end
@@ -237,7 +312,19 @@ function addon.import(source)
     return added
 end
 
-function addon.record(mapID, x, y, kind, itemID, objectID, exact, name, priorNode)
+local function recordLootSample(totals, bonusDrops)
+    totals.lootSamples = (totals.lootSamples or 0) + 1
+
+    if next(bonusDrops) then
+        totals.bonusDrops = totals.bonusDrops or {}
+
+        for dropID in pairs(bonusDrops) do
+            totals.bonusDrops[dropID] = (totals.bonusDrops[dropID] or 0) + 1
+        end
+    end
+end
+
+function addon.record(mapID, x, y, kind, itemID, objectID, exact, name, priorNode, bonusDrops, observedPrimary)
     local width, height = addon.mapSize(mapID)
     local best, bestDistance = priorNode, math.huge
 
@@ -269,6 +356,24 @@ function addon.record(mapID, x, y, kind, itemID, objectID, exact, name, priorNod
 
     if kind == "MINING" then
         addon.mined[best.id] = best.lastGather
+    end
+
+    if bonusDrops then
+        includeLegacyLootByPrimary(best)
+        best.primaryLootMigrated = true
+
+        recordLootSample(best, bonusDrops)
+
+        if observedPrimary and next(observedPrimary) then
+            best.lootByPrimary = best.lootByPrimary or {}
+
+            for primaryID in pairs(observedPrimary) do
+                local totals = best.lootByPrimary[primaryID] or {}
+
+                best.lootByPrimary[primaryID] = totals
+                recordLootSample(totals, bonusDrops)
+            end
+        end
     end
 
     if addon.tracking[kind] and addon.settings.recentMinutes ~= 0 then
