@@ -1,6 +1,13 @@
 local addonName, addon = ...
 local readable, number = addon.readable, addon.number
 local frame = CreateFrame("Frame")
+local debugEnabled = false
+
+local function debugLog(format, ...)
+    if debugEnabled then
+        print("TeddiGatherer debug " .. string.format(format, ...))
+    end
+end
 
 local spells = {
     [2575] = "MINING", [2576] = "MINING", [3564] = "MINING", [10248] = "MINING",
@@ -12,13 +19,14 @@ local spells = {
 local resources = {
     MINING = {
         [2770] = true, [2771] = true, [2772] = true, [2775] = true, [2776] = true,
-        [3858] = true, [7911] = true, [10620] = true, [11370] = true,
+        [3340] = true, [3858] = true, [4278] = true, [5833] = true, [7911] = true,
+        [10620] = true, [11370] = true,
     },
     HERBALISM = {
         [765] = true, [785] = true, [2447] = true, [2449] = true, [2450] = true,
-        [2452] = true, [2453] = true, [3355] = true, [3356] = true, [3357] = true,
+        [2453] = true, [3355] = true, [3356] = true, [3357] = true,
         [3358] = true, [3369] = true, [3818] = true, [3819] = true, [3820] = true,
-        [3821] = true, [4625] = true, [8153] = true, [8831] = true, [8836] = true,
+        [3821] = true, [4625] = true, [8831] = true, [8836] = true,
         [8838] = true, [8839] = true, [8845] = true, [8846] = true, [13463] = true,
         [13464] = true, [13465] = true, [13466] = true, [13467] = true, [13468] = true,
     },
@@ -92,6 +100,8 @@ local function start(guid, spellID)
     local x, y = addon.playerPosition(mapID)
 
     if x then
+        debugLog("Tracking %s cast (spell %d, map %d).", kind, spellID, mapID)
+
         return { guid = guid, mapID = mapID, x = x, y = y, at = GetTime(), kind = kind }
     end
 end
@@ -122,6 +132,12 @@ local function locateSource(source, mapID)
                 end
             end
         end
+    end
+end
+
+local function gameObjectID(guid)
+    if readable(guid) and type(guid) == "string" then
+        return tonumber(guid:match("^GameObject%-%d+%-%d+%-%d+%-%d+%-(%d+)%-"))
     end
 end
 
@@ -177,7 +193,7 @@ local function commit()
 
     local source = cast.loot.source
     local priorNode = source and source == lastSource and mapID == lastMap and lastNode or nil
-    local objectID = source and tonumber(source:match("^GameObject%-%d+%-%d+%-%d+%-%d+%-(%d+)%-"))
+    local objectID = gameObjectID(source)
 
     lastNode = addon.record(
         mapID,
@@ -188,9 +204,14 @@ local function commit()
         objectID,
         cast.loot.x ~= nil,
         cast.loot.name,
-        priorNode
+        priorNode,
+        cast.loot.bonusDrops,
+        cast.loot.observedPrimary
     )
     lastSource, lastMap = source, mapID
+
+    debugLog("Recorded %s gather on map %d.", cast.kind, mapID)
+
     addon.refreshMaps()
 end
 
@@ -208,22 +229,34 @@ local function loot()
     end
 
     local itemID, source
+    local bonusDrops = {}
+    local observedPrimary = {}
+    local primaryItems = resources[cast.kind]
 
     for slot = 1, count do
         local slotType = GetLootSlotType(slot)
 
-        if number(slotType) and slotType == Enum.LootSlotType.Item then
+        if not number(slotType) then
+            bonusDrops = nil
+        elseif slotType == Enum.LootSlotType.Item then
             source = readSources(source, GetLootSourceInfo(slot))
+
             if source == false then
                 pending = nil
+
                 return
             end
 
             local link = GetLootSlotLink(slot)
             local id = readable(link) and type(link) == "string" and tonumber(link:match("item:(%d+)"))
 
-            if id and resources[cast.kind][id] then
+            if not id then
+                bonusDrops = nil
+            elseif primaryItems[id] then
                 itemID = id
+                observedPrimary[id] = true
+            elseif bonusDrops then
+                bonusDrops[id] = true
             end
         end
     end
@@ -234,21 +267,67 @@ local function loot()
 
     local x, y, name = locateSource(source, cast.mapID)
 
-    cast.loot = { source = source, itemID = itemID, x = x, y = y, name = name }
+    cast.loot = {
+        source = source,
+        itemID = itemID,
+        x = x,
+        y = y,
+        name = name,
+        bonusDrops = bonusDrops,
+        observedPrimary = observedPrimary,
+    }
+
     commit()
 end
 
-local function setDisplay(key)
+local displayToggles = {
+    minimap = true,
+    world = true,
+    continent = true,
+    zone = true,
+    clusters = true,
+    trail = true,
+}
+
+local mapFilters = {
+    auto = "AUTO",
+    all = "ALL",
+    mining = "MINING",
+    herbalism = "HERBALISM",
+}
+
+local zoneStatToggles = {
+    stats = { "zoneStats", "zone primary stats" },
+    bonus = { "zoneBonusStats", "zone bonus stats" },
+}
+
+local function setDisplay(key, label)
     addon.settings[key] = addon.settings[key] == false
-    print("TeddiGatherer " .. key .. (addon.settings[key] and " on" or " off"))
+
+    print("TeddiGatherer " .. (label or key) .. (addon.settings[key] and " on" or " off"))
 end
 
 local commandHelp = {
     { "/tg all", "Show all gathering pins" },
     { "/tg mining", "Show mining pins only" },
     { "/tg herbalism", "Show herb pins only" },
+    { "/tg map auto", "Show learned professions on the world map (default)" },
+    { "/tg map all", "Show all gathering pins on the world map" },
+    { "/tg map mining", "Show only mining pins on the world map" },
+    { "/tg map herbalism", "Show only herb pins on the world map" },
+    { "/tg map bonus", "Toggle bonus-drop icons on the continent map" },
+    { "/tg map alpha <0–100>", "Set unhighlighted continent icon opacity (default 25%)" },
     { "/tg minimap", "Toggle minimap pins" },
-    { "/tg world", "Toggle world map pins" },
+    { "/tg minimap auto", "Show learned professions on the minimap (default)" },
+    { "/tg minimap all", "Show all gathering professions on the minimap" },
+    { "/tg minimap mining", "Show mining pins on the minimap" },
+    { "/tg minimap herbalism", "Show herb pins on the minimap" },
+    { "/tg minimap chests", "Toggle chest pins independently of the minimap profession filter" },
+    { "/tg world", "Toggle the entire world map overlay" },
+    { "/tg continent", "Toggle continent resource icons" },
+    { "/tg zone", "Toggle detailed zone gathering pins" },
+    { "/tg zone stats", "Toggle primary resource stats on the zone map" },
+    { "/tg zone bonus", "Toggle bonus-drop stats on the zone map" },
     { "/tg clusters", "Toggle world map clusters" },
     { "/tg trail", "Toggle breadcrumbs" },
     { "/tg trail <1–30>", "Set breadcrumb duration in minutes" },
@@ -257,6 +336,7 @@ local commandHelp = {
     { "/tg mined <0–60>", "Set amber checkmark duration in minutes (0 turns it off)" },
     { "/tg import", "Import locations from Gatherer" },
     { "/tg status", "Show saved location and visible pin counts" },
+    { "/tg debug", "Toggle debug messages for this UI session" },
 }
 
 local function command(message)
@@ -264,38 +344,120 @@ local function command(message)
 
     if verb == "status" then
         addon.mapStatus()
+
+        return
+
+    elseif verb == "debug" then
+        debugEnabled = not debugEnabled
+
+        print("TeddiGatherer debug " .. (debugEnabled and "on for this UI session" or "off"))
+
         return
 
     elseif verb == "import" then
         local added = addon.import(GathererDB)
 
-        print(added and ("TeddiGatherer imported " .. added .. " new Gatherer locations.")
-            or "Enable Gatherer for this login to import its latest saved locations.")
+        print(
+            added and ("TeddiGatherer imported " .. added .. " new Gatherer locations.")
+                or "Enable Gatherer for this login to import its latest saved locations."
+        )
 
     elseif verb == "trail" and arg ~= "" then
         local minutes = tonumber(arg)
 
         if not minutes or minutes < 1 or minutes > 30 then
             print("Use /tg trail 1–30 to set how many minutes of breadcrumbs to show.")
+
             return
         end
 
         addon.settings.trailMinutes, addon.settings.trail = minutes, true
+
         print("TeddiGatherer shows the last " .. minutes .. " min of breadcrumbs.")
 
-    elseif verb == "minimap" or verb == "world" or verb == "trail" or verb == "clusters" then
+    elseif verb == "minimap" and arg ~= "" then
+        local filter = mapFilters[arg]
+
+        if filter then
+            addon.settings.minimapFilter = filter
+
+            print("TeddiGatherer minimap filter set to " .. arg .. ".")
+        elseif arg == "chests" then
+            addon.settings.minimapTreasure = addon.settings.minimapTreasure == false
+
+            print("TeddiGatherer minimap chests " .. (addon.settings.minimapTreasure and "on" or "off"))
+        else
+            print("Use /tg minimap with auto, all, mining, herbalism, or chests.")
+
+            return
+        end
+
+    elseif verb == "zone" and arg ~= "" then
+        local toggle = zoneStatToggles[arg]
+
+        if not toggle then
+            print("Use /tg zone for pins, /tg zone stats, or /tg zone bonus.")
+
+            return
+        end
+
+        setDisplay(toggle[1], toggle[2])
+
+    elseif displayToggles[verb] then
         setDisplay(verb)
 
-    elseif verb == "mining" or verb == "herbalism" or verb == "all" then
-        addon.settings.filter = verb ~= "all" and verb:upper() or nil
+    elseif verb == "map" and arg == "bonus" then
+        setDisplay("bonus")
+
+    elseif verb == "map" and (arg == "alpha" or arg:match("^alpha%s")) then
+        local percent = tonumber(arg:match("^alpha%s+(.+)$"))
+
+        if not number(percent) or percent < 0 or percent > 100 then
+            print("Use /tg map alpha 0–100 to set the opacity of unhighlighted continent icons.")
+
+            return
+        end
+
+        addon.settings.continentIdleAlpha = percent / 100
+
+        print(string.format("TeddiGatherer unhighlighted continent icons set to %g%% opacity.", percent))
+
+    elseif verb == "map" then
+        local filter = mapFilters[arg]
+
+        if not filter then
+            print("Use /tg map with auto, all, mining, herbalism, bonus, or alpha.")
+
+            return
+        end
+
+        addon.settings.mapFilter = filter
+
+        print("TeddiGatherer world map filter set to " .. arg .. ".")
+
+    elseif mapFilters[verb] and verb ~= "auto" then
+        addon.settings.mapFilter = mapFilters[verb]
+        addon.settings.filter = verb ~= "all" and mapFilters[verb] or nil
+        addon.settings.minimapFilter = mapFilters[verb]
+
         print("TeddiGatherer showing " .. verb .. " locations.")
 
-    elseif verb == "opacity" and tonumber(arg) and tonumber(arg) >= 10 and tonumber(arg) <= 100 then
+    elseif verb == "opacity"
+        and tonumber(arg)
+        and tonumber(arg) >= 10
+        and tonumber(arg) <= 100
+    then
         addon.settings.opacity = tonumber(arg) / 100
+
         print("TeddiGatherer opacity " .. arg .. "%")
 
-    elseif verb == "recent" and tonumber(arg) and tonumber(arg) >= 0 and tonumber(arg) <= 60 then
+    elseif verb == "recent"
+        and tonumber(arg)
+        and tonumber(arg) >= 0
+        and tonumber(arg) <= 60
+    then
         addon.settings.recentMinutes = tonumber(arg)
+
         print("TeddiGatherer recent passes " .. (tonumber(arg) == 0 and "off" or ("fade for " .. arg .. " min")))
 
     elseif verb == "mined" then
@@ -303,13 +465,17 @@ local function command(message)
 
         if not number(minutes) or minutes < 0 or minutes > 60 then
             print("Use /tg mined 0–60 to set the amber tick duration in minutes. Use 0 to hide it.")
+
             return
         end
 
         addon.settings.minedMinutes = minutes
+
         print("TeddiGatherer mined ticks " .. (minutes == 0 and "off" or ("last " .. minutes .. " min")))
+
     else
         print("|cffffd080TeddiGatherer commands|r")
+
         for _, entry in ipairs(commandHelp) do
             print(string.format("|cffffd080%s|r — %s", entry[1], entry[2]))
         end
@@ -404,6 +570,19 @@ frame:SetScript("OnEvent", function(_, event, unit, a, b, c)
             addon.refreshRouteTracking()
         end
 
+    elseif event == "SKILL_LINES_CHANGED" then
+        if addon.active then
+            local settings = addon.settings
+            local mapFilter = settings.mapFilter
+            local minimapFilter = settings.minimapFilter or settings.filter
+            local autoMap = not mapFilter or mapFilter == "AUTO"
+            local autoMinimap = not minimapFilter or minimapFilter == "AUTO"
+
+            if autoMap or autoMinimap then
+                addon.refreshMaps()
+            end
+        end
+
     elseif event == "ZONE_CHANGED" or event == "ZONE_CHANGED_INDOORS" or event == "ZONE_CHANGED_NEW_AREA"
         or (event == "CVAR_UPDATE" and unit == "rotateMinimap") then
         if addon.active then
@@ -411,6 +590,10 @@ frame:SetScript("OnEvent", function(_, event, unit, a, b, c)
         end
 
     elseif event == "LOOT_READY" or event == "LOOT_OPENED" then
+        if pending then
+            debugLog("%s during %s capture.", event, pending.kind)
+        end
+
         loot()
 
     elseif readable(unit) and unit == "player" then
@@ -447,6 +630,7 @@ for _, event in ipairs({
     "LOOT_OPENED",
     "UNIT_SPELLCAST_SENT",
     "MINIMAP_UPDATE_TRACKING",
+    "SKILL_LINES_CHANGED",
     "PLAYER_DEAD",
     "PLAYER_ALIVE",
     "PLAYER_UNGHOST",

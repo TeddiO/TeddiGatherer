@@ -5,8 +5,49 @@ local tracking = addon.tracking
 local texturePath = "Interface\\AddOns\\TeddiGatherer\\"
 local miniSize = 14
 
-local function visible(kind)
-    return not addon.settings.filter or addon.settings.filter == kind
+local gatheringSkillLines = {
+    [182] = "HERBALISM",
+    [186] = "MINING",
+}
+
+local function learnedGatheringProfessions()
+    if not GetProfessions or not GetProfessionInfo then
+        return
+    end
+
+    local learned = {}
+
+    for _, index in pairs({ GetProfessions() }) do
+        if not number(index) then
+            return
+        end
+
+        local _, _, _, _, _, _, skillLine = GetProfessionInfo(index)
+
+        if not number(skillLine) then
+            return
+        end
+
+        local kind = gatheringSkillLines[skillLine]
+
+        if kind then
+            learned[kind] = true
+        end
+    end
+
+    return learned
+end
+
+local function professionVisible(kind, filter, learned)
+    if learned then
+        return learned[kind] == true
+    end
+
+    if not filter or filter == "AUTO" then
+        filter = addon.settings.filter
+    end
+
+    return not filter or filter == "ALL" or filter == kind
 end
 
 local function paint(texture, node, opacity, recent)
@@ -55,6 +96,7 @@ local function showMinedMark(pin, parent, mined)
 end
 
 local mini, miniCount, shown = {}, 0, 0
+local minimapKinds = {}
 local overlay, ticker, tickerInterval, currentMap, rotate, instance, battleground
 local trailActive, cityMap
 local lastX, lastY, lastFacing, lastRadius, lastWidth, lastHeight, lastRevision
@@ -81,7 +123,7 @@ local function refreshMiniMined(pin)
 end
 
 local function showMini(node, east, north)
-    if not visible(node.kind) then
+    if not minimapKinds[node.kind] then
         return
     end
 
@@ -312,10 +354,17 @@ end
 
 local provider
 local worldPins, activeWorld = {}, 0
+local zoneSummaries, activeSummaries = {}, 0
+local highlightedZone
 local worldTicker, worldInterval, worldOverlay, zoomTimer, minedTimer
-local worldEntries, worldRects, worldWidth, worldHeight, worldScale
+local worldEntries, worldWidth, worldHeight, worldScale, worldTrailMapID
+local worldProfessions
 local breadcrumbs, activeBreadcrumbs = {}, 0
 local lastTrailVersion, lastTrailMinute, nextTrailExpiry
+
+local function worldVisible(kind)
+    return professionVisible(kind, addon.settings.mapFilter, worldProfessions)
+end
 
 local function nodeName(node)
     local itemName = node.itemID and C_Item.GetItemNameByID(node.itemID)
@@ -368,9 +417,467 @@ local function tooltip(pin)
     GameTooltip:Show()
 end
 
+local bonusTooltip
+
 local function hideTooltip(pin)
     if GameTooltip:IsOwned(pin) then
         GameTooltip:Hide()
+    end
+
+    if bonusTooltip and bonusTooltip:IsOwned(pin) then
+        bonusTooltip:Hide()
+    end
+end
+
+local summaryIconSize, summaryIconGap = 14, 2
+local minProfessionGathers = 20
+local defaultContinentIdleAlpha = 0.25
+
+local summaryProfessions = {
+    MINING = {
+        spellID = 2575,
+        unknown = "Unidentified ore",
+        accent = { 0.95, 0.71, 0.36 },
+    },
+    HERBALISM = {
+        spellID = 2366,
+        unknown = "Unidentified herb",
+        accent = { 0.48, 0.82, 0.50 },
+    },
+}
+
+local function startBonusTooltip(summary)
+    if not bonusTooltip then
+        bonusTooltip = CreateFrame("GameTooltip", "TeddiGathererBonusTooltip", UIParent, "GameTooltipTemplate")
+        bonusTooltip:SetClampedToScreen(true)
+
+        GameTooltip:HookScript("OnHide", function()
+            bonusTooltip:Hide()
+        end)
+    end
+
+    bonusTooltip:SetOwner(summary, "ANCHOR_NONE")
+    bonusTooltip:ClearAllPoints()
+    bonusTooltip:SetPoint("TOPLEFT", GameTooltip, "TOPRIGHT", 8, 0)
+    bonusTooltip:SetText("Bonus drops")
+
+    return bonusTooltip
+end
+
+local function showBonusTooltip(tooltip)
+    tooltip:Show()
+
+    local left, right = GameTooltip:GetLeft(), GameTooltip:GetRight()
+
+    if not number(left) or not number(right) then
+        return
+    end
+
+    local scale = GameTooltip:GetEffectiveScale()
+    local spaceNeeded = (tooltip:GetWidth() + 8) * tooltip:GetEffectiveScale()
+    local screenRight = UIParent:GetWidth() * UIParent:GetEffectiveScale()
+
+    if right * scale + spaceNeeded <= screenRight then
+        return
+    end
+
+    tooltip:ClearAllPoints()
+
+    if left * scale >= spaceNeeded then
+        tooltip:SetPoint("TOPRIGHT", GameTooltip, "TOPLEFT", -8, 0)
+    else
+        tooltip:SetPoint("TOPLEFT", GameTooltip, "BOTTOMLEFT", 0, -8)
+    end
+end
+
+local function addBonusRatesByPrimary(tooltip, lootByPrimary, dropID)
+    local sources = {}
+
+    for primaryID, totals in pairs(lootByPrimary) do
+        if totals.bonusDrops[dropID] then
+            sources[#sources + 1] = primaryID
+        end
+    end
+
+    table.sort(sources)
+
+    for _, primaryID in ipairs(sources) do
+        local totals = lootByPrimary[primaryID]
+        local matches = totals.bonusDrops[dropID]
+        local samples = totals.lootSamples
+        local name = C_Item.GetItemNameByID(primaryID)
+
+        if not readable(name) or not name then
+            name = string.format("Item %d", primaryID)
+        end
+
+        local frequency = string.format("%d/%d", matches, samples)
+
+        if samples >= minProfessionGathers then
+            frequency = string.format("%s (%.1f%%)", frequency, 100 * matches / samples)
+        end
+
+        tooltip:AddDoubleLine("  " .. name, frequency, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8)
+    end
+end
+
+local function addSummaryStat(tooltip, stats, material, newProfession)
+    local node = material.node
+    local profession = summaryProfessions[node.kind]
+    local accent = profession.accent
+    local totals = material.bonus and stats.lootSamplesByKind or stats.gatheredByKind
+    local total = totals[node.kind]
+    local showShare = total >= minProfessionGathers
+
+    if newProfession then
+        local label = style[node.kind][1]
+        local sampleLabel = material.bonus and "loot samples" or "recorded gathers"
+        local thresholdLabel = material.bonus and "loot samples for percentages" or "gathers for percentages"
+        local heading
+
+        if showShare then
+            heading = string.format("%s (%d %s)", label, total, sampleLabel)
+        else
+            heading = string.format("%s (%d/%d %s)", label, total, minProfessionGathers, thresholdLabel)
+        end
+
+        tooltip:AddLine(heading, accent[1], accent[2], accent[3])
+    end
+
+    local itemName = node.itemID and C_Item.GetItemNameByID(node.itemID)
+
+    if not readable(itemName) then
+        itemName = nil
+    end
+
+    local name = itemName
+        or node.name
+        or (node.material and node.material:gsub("_", " "))
+        or profession.unknown
+
+    if showShare then
+        local share = 100 * material.gathered / total
+        local frequency = string.format("%d (%.1f%%)", material.gathered, share)
+
+        tooltip:AddDoubleLine(name, frequency, 0.9, 0.9, 0.9, accent[1], accent[2], accent[3])
+    elseif material.bonus then
+        local frequency = string.format("%d with drop", material.gathered)
+
+        tooltip:AddDoubleLine(name, frequency, 0.9, 0.9, 0.9, accent[1], accent[2], accent[3])
+    else
+        tooltip:AddLine(name, 0.9, 0.9, 0.9)
+    end
+
+    if material.bonus then
+        addBonusRatesByPrimary(tooltip, stats.lootByPrimaryKind[node.kind], node.itemID)
+    end
+end
+
+local function fillSummaryStats(tooltip, stats, bonus)
+    local previousKind
+
+    for _, material in ipairs(stats.materials) do
+        if (material.bonus == true) == bonus then
+            local kind = material.node.kind
+
+            addSummaryStat(tooltip, stats, material, kind ~= previousKind)
+
+            previousKind = kind
+        end
+    end
+end
+
+local function summaryTooltip(summary)
+    GameTooltip:SetOwner(summary, "ANCHOR_RIGHT")
+    GameTooltip:SetText(summary.zone)
+    fillSummaryStats(GameTooltip, summary.stats, false)
+    GameTooltip:Show()
+
+    if summary.stats.hasBonus then
+        local bonusWindow = startBonusTooltip(summary)
+
+        fillSummaryStats(bonusWindow, summary.stats, true)
+        showBonusTooltip(bonusWindow)
+    end
+end
+
+local function collectZoneStats(nodes, showBonusDrops)
+    local materials, byKind = {}, { MINING = {}, HERBALISM = {} }
+    local bonusByKind = { MINING = {}, HERBALISM = {} }
+    local gatheredByKind, lootSamplesByKind = {}, {}
+    local lootByPrimaryKind = { MINING = {}, HERBALISM = {} }
+    local hasBonus = false
+
+    for _, node in ipairs(nodes) do
+        local byKey = byKind[node.kind]
+
+        if byKey and worldVisible(node.kind) then
+            local key = node.itemID or node.material or node.name or false
+            local material = byKey[key]
+            local gathered = node.gathered or 0
+
+            if not material then
+                material = { node = node, gathered = 0 }
+                byKey[key] = material
+                materials[#materials + 1] = material
+            end
+
+            material.gathered = material.gathered + gathered
+            gatheredByKind[node.kind] = (gatheredByKind[node.kind] or 0) + gathered
+            lootSamplesByKind[node.kind] = (lootSamplesByKind[node.kind] or 0) + (node.lootSamples or 0)
+
+            if showBonusDrops and node.bonusDrops then
+                local byItem = bonusByKind[node.kind]
+
+                for itemID, count in pairs(node.bonusDrops) do
+                    if count > 0 then
+                        local bonus = byItem[itemID]
+
+                        if not bonus then
+                            bonus = {
+                                node = { kind = node.kind, itemID = itemID },
+                                gathered = 0,
+                                bonus = true,
+                            }
+
+                            byItem[itemID] = bonus
+                            materials[#materials + 1] = bonus
+                            hasBonus = true
+                        end
+
+                        bonus.gathered = bonus.gathered + count
+                    end
+                end
+            end
+
+            if showBonusDrops and node.lootByPrimary then
+                local byPrimary = lootByPrimaryKind[node.kind]
+
+                for primaryID, sample in pairs(node.lootByPrimary) do
+                    local totals = byPrimary[primaryID]
+
+                    if not totals then
+                        totals = { lootSamples = 0, bonusDrops = {} }
+                        byPrimary[primaryID] = totals
+                    end
+
+                    totals.lootSamples = totals.lootSamples + sample.lootSamples
+
+                    if sample.bonusDrops then
+                        for dropID, count in pairs(sample.bonusDrops) do
+                            totals.bonusDrops[dropID] = (totals.bonusDrops[dropID] or 0) + count
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if #materials == 0 then
+        return
+    end
+
+    table.sort(materials, function(first, second)
+        local a, b = first.node, second.node
+
+        if a.kind ~= b.kind then
+            return a.kind == "MINING"
+        end
+
+        if first.bonus ~= second.bonus then
+            return not first.bonus
+        end
+
+        local totals = first.bonus and lootSamplesByKind or gatheredByKind
+
+        if totals[a.kind] >= minProfessionGathers and first.gathered ~= second.gathered then
+            return first.gathered > second.gathered
+        end
+
+        if a.itemID ~= b.itemID then
+            return (a.itemID or math.huge) < (b.itemID or math.huge)
+        end
+
+        return (a.material or a.name or "") < (b.material or b.name or "")
+    end)
+
+    return {
+        materials = materials,
+        gatheredByKind = gatheredByKind,
+        lootSamplesByKind = lootSamplesByKind,
+        lootByPrimaryKind = lootByPrimaryKind,
+        hasBonus = hasBonus,
+    }
+end
+
+local function showZoneSummary(zone, rect, stats)
+    activeSummaries = activeSummaries + 1
+    local summary = zoneSummaries[activeSummaries]
+
+    if not summary then
+        summary = CreateFrame("Frame", nil, worldOverlay)
+        summary:EnableMouseMotion(true)
+        summary:SetScript("OnEnter", summaryTooltip)
+        summary:SetScript("OnLeave", hideTooltip)
+        summary.icons = {}
+        zoneSummaries[activeSummaries] = summary
+    end
+
+    summary.zone, summary.mapID, summary.rect, summary.stats = zone.name, zone.mapID, rect, stats
+    local materials = stats.materials
+
+    for i, material in ipairs(materials) do
+        local node = material.node
+        local icon = summary.icons[i]
+
+        if not icon then
+            icon = CreateFrame("Frame", nil, summary)
+
+            local background = icon:CreateTexture(nil, "BACKGROUND")
+
+            background:SetAllPoints()
+            background:SetColorTexture(0.07, 0.08, 0.09, 1)
+
+            icon.art = icon:CreateTexture(nil, "ARTWORK")
+            icon.art:SetPoint("CENTER")
+            icon.art:SetTexCoord(0.07, 0.93, 0.07, 0.93)
+
+            icon.accent = icon:CreateTexture(nil, "OVERLAY")
+            icon.accent:SetPoint("BOTTOM")
+
+            summary.icons[i] = icon
+        end
+
+        local profession = summaryProfessions[node.kind]
+        local texture = node.itemID and C_Item.GetItemIconByID(node.itemID)
+        local accent = profession.accent
+
+        icon.art:SetTexture(texture or C_Spell.GetSpellTexture(profession.spellID) or 134400)
+        icon.accent:SetColorTexture(accent[1], accent[2], accent[3], 1)
+        icon:Show()
+    end
+
+    for i = #materials + 1, #summary.icons do
+        summary.icons[i]:Hide()
+    end
+
+    summary:SetAlpha(addon.settings.continentIdleAlpha or defaultContinentIdleAlpha)
+    summary:Show()
+end
+
+local function hoveredZone(viewport, mapID)
+    if not viewport:IsMouseOver() then
+        return
+    end
+
+    local x, y = viewport:GetNormalizedCursorPosition()
+
+    if not addon.validPosition(x, y) then
+        return
+    end
+
+    if C_Map.GetMapHighlightInfoAtPosition then
+        local fileID, atlas = C_Map.GetMapHighlightInfoAtPosition(mapID, x, y)
+        local hasFile = number(fileID) and fileID > 0
+        local hasAtlas = readable(atlas) and type(atlas) == "string" and atlas ~= ""
+
+        if not hasFile and not hasAtlas then
+            return
+        end
+    end
+
+    local info = C_Map.GetMapInfoAtPosition(mapID, x, y)
+
+    if readable(info) and info and number(info.mapID) then
+        return info.mapID
+    end
+end
+
+local function updateSummaryHighlight(viewport, mapID)
+    local zone = hoveredZone(viewport, mapID)
+
+    if zone == highlightedZone then
+        return
+    end
+
+    highlightedZone = zone
+    local opacity = math.min(1, (addon.settings.opacity or 0.58) + 0.24)
+    local idleAlpha = addon.settings.continentIdleAlpha or defaultContinentIdleAlpha
+
+    for i = 1, activeSummaries do
+        local summary = zoneSummaries[i]
+
+        summary:SetAlpha(summary.mapID == zone and opacity or idleAlpha)
+    end
+end
+
+local zoneStatsPanel, zoneBonusPanel
+
+local function createZoneStatsPanel(name)
+    local panel = CreateFrame("GameTooltip", name, WorldMapFrame, "GameTooltipTemplate")
+
+    panel:SetFrameStrata("DIALOG")
+    panel:SetClampedToScreen(true)
+    panel:EnableMouse(false)
+
+    return panel
+end
+
+local function fillZoneStatsPanel(panel, viewport, title, stats, bonus)
+    panel:SetOwner(viewport, "ANCHOR_NONE")
+    panel:ClearAllPoints()
+    panel:SetPoint("TOPRIGHT", viewport, "TOPRIGHT", -12, -12)
+    panel:SetText(title)
+    fillSummaryStats(panel, stats, bonus)
+    panel:Show()
+end
+
+local function showZoneStats(viewport, stats, showPrimary, showBonus)
+    if showPrimary then
+        zoneStatsPanel = zoneStatsPanel or createZoneStatsPanel("TeddiGathererZoneStats")
+
+        fillZoneStatsPanel(zoneStatsPanel, viewport, "Primary resources", stats, false)
+    end
+
+    if showBonus and stats.hasBonus then
+        zoneBonusPanel = zoneBonusPanel or createZoneStatsPanel("TeddiGathererZoneBonusStats")
+
+        fillZoneStatsPanel(zoneBonusPanel, viewport, "Bonus drops", stats, true)
+
+        if showPrimary then
+            zoneBonusPanel:ClearAllPoints()
+            zoneBonusPanel:SetPoint("TOPRIGHT", zoneStatsPanel, "BOTTOMRIGHT", 0, -8)
+        end
+    end
+end
+
+local function resizeZoneSummaries(scale)
+    local step = summaryIconSize + summaryIconGap
+
+    for i = 1, activeSummaries do
+        local summary = zoneSummaries[i]
+        local rect, count = summary.rect, #summary.stats.materials
+        local availableColumns = math.floor((rect[3] * worldWidth * scale + summaryIconGap) / step)
+        local columns = math.max(1, math.min(count, 5, availableColumns))
+        local rows = math.ceil(count / columns)
+
+        summary:SetSize((columns * step - summaryIconGap) / scale, (rows * step - summaryIconGap) / scale)
+        summary:SetPoint(
+            "CENTER", worldOverlay, "TOPLEFT",
+            (rect[1] + rect[3] / 2) * worldWidth,
+            -(rect[2] + rect[4] / 2) * worldHeight
+        )
+
+        for index = 1, count do
+            local icon = summary.icons[index]
+            local row, column = math.floor((index - 1) / columns), (index - 1) % columns
+            local rowCount = math.min(columns, count - row * columns)
+
+            icon:SetSize(summaryIconSize / scale, summaryIconSize / scale)
+            icon.art:SetSize((summaryIconSize - 2) / scale, (summaryIconSize - 2) / scale)
+            icon.accent:SetSize((summaryIconSize - 2) / scale, 1 / scale)
+            icon:SetPoint("TOP", summary, "TOP", (column - (rowCount - 1) / 2) * step / scale, -row * step / scale)
+        end
     end
 end
 
@@ -391,6 +898,8 @@ local function resizeWorld(scale)
     for i = 1, activeBreadcrumbs do
         breadcrumbs[i]:SetSize(3.5 / scale, 3.5 / scale)
     end
+
+    resizeZoneSummaries(scale)
 end
 
 local function groupRecent(group, timestamp)
@@ -541,6 +1050,10 @@ local function layoutWorldPins(scale)
 end
 
 local function refreshBreadcrumbs(timestamp, scale)
+    if not worldTrailMapID then
+        return
+    end
+
     local minute = math.floor(timestamp / 30)
 
     if lastTrailVersion == trailVersion and lastTrailMinute == minute
@@ -556,10 +1069,9 @@ local function refreshBreadcrumbs(timestamp, scale)
     if addon.settings.trail ~= false and not instance then
         for i = trailHead, trailTail do
             local point = trail[i]
-            local rect = worldRects[point.mapID]
             local age = timestamp - point.at
 
-            if rect and age < keepFor then
+            if point.mapID == worldTrailMapID and age < keepFor then
                 nextTrailExpiry = nextTrailExpiry or (point.at + keepFor)
                 used = used + 1
                 local dot = breadcrumbs[used]
@@ -571,7 +1083,7 @@ local function refreshBreadcrumbs(timestamp, scale)
 
                 dot:SetSize(3.5 / scale, 3.5 / scale)
                 dot:SetPoint("CENTER", worldOverlay, "TOPLEFT",
-                    (rect[1] + point.x * rect[3]) * worldWidth, -(rect[2] + point.y * rect[4]) * worldHeight)
+                    point.x * worldWidth, -point.y * worldHeight)
                 dot:SetColorTexture(0.46, 0.78, 0.92, 0.24 + 0.48 * (1 - age / keepFor))
                 dot:Show()
             end
@@ -613,7 +1125,7 @@ local function refreshWorldTicker()
     local interval
     local refreshPins = (tracking.MINING or tracking.HERBALISM) and activeWorld > 0 and addon.settings.recentMinutes ~= 0
 
-    if trailActive or refreshPins then
+    if (worldTrailMapID and trailActive) or refreshPins then
         interval = instance and 3 or 1
     elseif activeBreadcrumbs > 0 then
         interval = 5
@@ -652,6 +1164,31 @@ local function isCityMap(mapID)
     end
 
     return false
+end
+
+local function refreshMinimapFilter()
+    local settings = addon.settings
+    local filter = settings.minimapFilter or settings.filter
+    local learned
+
+    if not filter or filter == "AUTO" then
+        learned = learnedGatheringProfessions()
+    end
+
+    for kind in pairs(style) do
+        local shown
+
+        if kind == "TREASURE" then
+            shown = settings.minimapTreasure ~= false
+        else
+            shown = professionVisible(kind, filter, learned)
+        end
+
+        if minimapKinds[kind] ~= shown then
+            minimapKinds[kind] = shown
+            lastX = nil
+        end
+    end
 end
 
 function addon.refreshMinimap()
@@ -697,6 +1234,10 @@ function addon.refreshMinimap()
         clearMini()
     end
 
+    if display then
+        refreshMinimapFilter()
+    end
+
     if active then
         if not ticker then
             ticker = C_Timer.NewTicker(interval, drawMini)
@@ -716,7 +1257,8 @@ function addon.attachWorldMap()
         return
     end
 
-    local canvas = WorldMapFrame.ScrollContainer.Child
+    local viewport = WorldMapFrame.ScrollContainer
+    local canvas = viewport.Child
 
     worldOverlay = CreateFrame("Frame", nil, canvas)
     worldOverlay:SetAllPoints(canvas)
@@ -725,6 +1267,9 @@ function addon.attachWorldMap()
     provider = CreateFromMixins(MapCanvasDataProviderMixin)
 
     function provider:RemoveAllData()
+        worldOverlay:SetScript("OnUpdate", nil)
+        highlightedZone = nil
+
         if worldTicker then
             worldTicker:Cancel()
             worldTicker = nil
@@ -751,9 +1296,26 @@ function addon.attachWorldMap()
             breadcrumbs[i]:Hide()
         end
 
+        for i = 1, activeSummaries do
+            local summary = zoneSummaries[i]
+
+            hideTooltip(summary)
+            summary:Hide()
+        end
+
+        if zoneStatsPanel then
+            zoneStatsPanel:Hide()
+        end
+
+        if zoneBonusPanel then
+            zoneBonusPanel:Hide()
+        end
+
         activeWorld = 0
+        activeSummaries = 0
         activeBreadcrumbs = 0
         worldEntries = nil
+        worldTrailMapID = nil
         lastTrailVersion = nil
     end
 
@@ -781,32 +1343,79 @@ function addon.attachWorldMap()
             worldScale = 1
         end
 
-        worldEntries, worldRects = {}, {}
-        local function addPins(nodes, left, top, spanX, spanY, size)
-            if not nodes then
-                return
+        local filter = addon.settings.mapFilter
+
+        worldProfessions = nil
+
+        if not filter or filter == "AUTO" then
+            worldProfessions = learnedGatheringProfessions()
+        end
+
+        local info = C_Map.GetMapInfo(mapID)
+        local isContinent = info and info.mapType == Enum.UIMapType.Continent
+
+        worldEntries = {}
+        worldTrailMapID = not isContinent and mapID or nil
+
+        if isContinent then
+            for _, child in ipairs(C_Map.GetMapChildrenInfo(mapID, Enum.UIMapType.Zone, false) or {}) do
+                local left, right, top, bottom = C_Map.GetMapRectOnMap(child.mapID, mapID)
+
+                if number(left) and number(right)
+                    and number(top) and number(bottom)
+                    and right > left and bottom > top
+                then
+                    local rect = { left, top, right - left, bottom - top }
+                    local nodes = addon.db.nodes[child.mapID]
+
+                    if nodes and addon.settings.continent ~= false then
+                        local stats = collectZoneStats(nodes, addon.settings.bonus ~= false)
+
+                        if stats then
+                            showZoneSummary(child, rect, stats)
+                        end
+                    end
+                end
             end
 
-            for _, node in ipairs(nodes) do
-                if visible(node.kind) then
+        elseif addon.settings.zone ~= false then
+            for _, node in ipairs(addon.db.nodes[mapID] or {}) do
+                if worldVisible(node.kind) then
                     worldEntries[#worldEntries + 1] = {
-                        node = node, x = left + node.x * spanX, y = top + node.y * spanY, size = size,
+                        node = node,
+                        x = node.x,
+                        y = node.y,
+                        size = 15,
                     }
                 end
             end
         end
 
-        worldRects[mapID] = { 0, 0, 1, 1 }
-        addPins(addon.db.nodes[mapID], 0, 0, 1, 1, 15)
-        local info = C_Map.GetMapInfo(mapID)
+        if activeSummaries > 0 and viewport.GetNormalizedCursorPosition and C_Map.GetMapInfoAtPosition then
+            local elapsedSinceHighlight = 0
 
-        if info and info.mapType == Enum.UIMapType.Continent then
-            for _, child in ipairs(C_Map.GetMapChildrenInfo(mapID, Enum.UIMapType.Zone, false) or {}) do
-                local left, right, top, bottom = C_Map.GetMapRectOnMap(child.mapID, mapID)
+            updateSummaryHighlight(viewport, mapID)
+            worldOverlay:SetScript("OnUpdate", function(_, elapsed)
+                elapsedSinceHighlight = elapsedSinceHighlight + elapsed
 
-                if number(left) and number(right) and number(top) and number(bottom) and right > left and bottom > top then
-                    worldRects[child.mapID] = { left, top, right - left, bottom - top }
-                    addPins(addon.db.nodes[child.mapID], left, top, right - left, bottom - top, 8)
+                if elapsedSinceHighlight >= 0.05 then
+                    elapsedSinceHighlight = 0
+
+                    updateSummaryHighlight(viewport, mapID)
+                end
+            end)
+        end
+
+        if info and info.mapType == Enum.UIMapType.Zone then
+            local nodes = addon.db.nodes[mapID]
+            local showPrimary = addon.settings.zoneStats ~= false
+            local showBonus = addon.settings.zoneBonusStats ~= false
+
+            if nodes and (showPrimary or showBonus) then
+                local stats = collectZoneStats(nodes, showBonus)
+
+                if stats then
+                    showZoneStats(viewport, stats, showPrimary, showBonus)
                 end
             end
         end
@@ -929,7 +1538,7 @@ function addon.mapStatus()
 
     print(string.format("TeddiGatherer has %d locations. Player map %s has %d, with %d recently passed. Minimap shows %d. World map %s shows %d pins and %d breadcrumbs.",
         total, tostring(currentMap or "unknown"), nearbyMap and #nearbyMap or 0, recent, miniCount,
-        tostring(worldMapID or "closed"), activeWorld, activeBreadcrumbs))
+        tostring(worldMapID or "closed"), activeWorld + activeSummaries, activeBreadcrumbs))
 end
 
 function addon.initializeMaps()
