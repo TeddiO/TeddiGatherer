@@ -68,7 +68,15 @@ end
 local pending, completed, lastSource, lastMap, lastNode
 local enteredWorld
 
+local function inBattleground()
+    return select(2, IsInInstance()) == "pvp"
+end
+
 local function start(guid, spellID)
+    if inBattleground() then
+        return
+    end
+
     local kind = profession(spellID)
 
     if not kind then
@@ -141,7 +149,7 @@ local function commit()
     end
 
     pending, completed = nil, cast.guid
-    if GetTime() - cast.at > 7 then
+    if inBattleground() or GetTime() - cast.at > 7 then
         return
     end
 
@@ -379,11 +387,14 @@ frame:SetScript("OnEvent", function(_, event, unit, a, b, c)
     elseif event == "PLAYER_ENTERING_WORLD" then
         if addon.active then
             enteredWorld = true
+            if inBattleground() then
+                pending, lastSource, lastMap, lastNode = nil, nil, nil, nil
+            end
             addon.refreshRouteTracking(true)
         end
 
     elseif event == "SHARD_TRANSFER" then
-        if enteredWorld then
+        if enteredWorld and not inBattleground() then
             pending, lastSource, lastMap, lastNode = nil, nil, nil, nil
             addon.refreshLayer()
         end
@@ -391,6 +402,11 @@ frame:SetScript("OnEvent", function(_, event, unit, a, b, c)
     elseif event == "MINIMAP_UPDATE_TRACKING" or event == "PLAYER_DEAD" or event == "PLAYER_ALIVE" or event == "PLAYER_UNGHOST" then
         if addon.active then
             addon.refreshRouteTracking()
+        end
+
+    elseif event == "PLAYER_CONTROL_LOST" or event == "PLAYER_CONTROL_GAINED" then
+        if addon.active then
+            C_Timer.After(0, addon.refreshMinimap)
         end
 
     elseif event == "ZONE_CHANGED" or event == "ZONE_CHANGED_INDOORS" or event == "ZONE_CHANGED_NEW_AREA"
@@ -428,6 +444,8 @@ for _, event in ipairs({
     "ADDON_LOADED",
     "PLAYER_LOGIN",
     "PLAYER_ENTERING_WORLD",
+    "PLAYER_CONTROL_LOST",
+    "PLAYER_CONTROL_GAINED",
     "ZONE_CHANGED",
     "ZONE_CHANGED_INDOORS",
     "ZONE_CHANGED_NEW_AREA",
