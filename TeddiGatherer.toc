@@ -1,7 +1,7 @@
 ## Interface: 16001
 ## Title: TeddiGatherer
 ## Notes: Lightweight mining and herbalism tracking
-## Version: 1.0.0
+## Version: 1.0.1
 ## SavedVariables: TeddiGathererDB
 ## SavedVariablesPerCharacter: TeddiGathererRouteDB
 

@@ -68,7 +68,15 @@ end
 local pending, completed, lastSource, lastMap, lastNode
 local enteredWorld
 
+local function inBattleground()
+    return select(2, IsInInstance()) == "pvp"
+end
+
 local function start(guid, spellID)
+    if inBattleground() then
+        return
+    end
+
     local kind = profession(spellID)
 
     if not kind then
@@ -141,7 +149,7 @@ local function commit()
     end
 
     pending, completed = nil, cast.guid
-    if GetTime() - cast.at > 7 then
+    if inBattleground() or GetTime() - cast.at > 7 then
         return
     end
 
@@ -379,11 +387,14 @@ frame:SetScript("OnEvent", function(_, event, unit, a, b, c)
     elseif event == "PLAYER_ENTERING_WORLD" then
         if addon.active then
             enteredWorld = true
+            if inBattleground() then
+                pending, lastSource, lastMap, lastNode = nil, nil, nil, nil
+            end
             addon.refreshRouteTracking(true)
         end
 
     elseif event == "SHARD_TRANSFER" then
-        if enteredWorld then
+        if enteredWorld and not inBattleground() then
             pending, lastSource, lastMap, lastNode = nil, nil, nil, nil
             addon.refreshLayer()
         end

@@ -5,7 +5,7 @@ local tracking = addon.tracking
 local texturePath = "Interface\\AddOns\\TeddiGatherer\\"
 local miniSize = 14
 
-function addon.visible(kind)
+local function visible(kind)
     return not addon.settings.filter or addon.settings.filter == kind
 end
 
@@ -55,7 +55,8 @@ local function showMinedMark(pin, parent, mined)
 end
 
 local mini, miniCount, shown = {}, 0, 0
-local overlay, ticker, tickerInterval, currentMap, rotate, instance
+local overlay, ticker, tickerInterval, currentMap, rotate, instance, battleground
+local trailActive, cityMap
 local lastX, lastY, lastFacing, lastRadius, lastWidth, lastHeight, lastRevision
 local cos, sin, pxPerYardX, pxPerYardY
 local routeX, routeY, routeSecond, now
@@ -80,7 +81,7 @@ local function refreshMiniMined(pin)
 end
 
 local function showMini(node, east, north)
-    if not addon.visible(node.kind) then
+    if not visible(node.kind) then
         return
     end
 
@@ -178,11 +179,7 @@ local function routeReadyAfterSwap(x, y, mapWidth, mapHeight)
 end
 
 local function recordTrail(x, y, mapWidth, mapHeight)
-    if instance or addon.settings.trail == false or not (tracking.MINING or tracking.HERBALISM) then
-        return
-    end
-
-    if trailSecond and now - trailSecond < 2 then
+    if not trailActive or (trailSecond and now - trailSecond < 2) or UnitOnTaxi("player") then
         return
     end
 
@@ -311,55 +308,6 @@ local function drawMini()
     miniCount = shown
     lastX, lastY, lastFacing, lastRadius, lastWidth, lastHeight, lastRevision =
         x, y, facing, radius, width, height, addon.revision
-end
-
-function addon.refreshMinimap()
-    local _, instanceType = IsInInstance()
-
-    instance = instanceType == "party" or instanceType == "raid"
-    local mapID = C_Map.GetBestMapForUnit("player")
-
-    if not number(mapID) or mapID <= 0 then
-        mapID = nil
-    end
-
-    if mapID ~= currentMap then
-        clearMini()
-        routeX, trailX, trailSecond = nil, nil, nil
-        if mapID and routeHoldMap ~= mapID then
-            routeHoldMap = nil
-        end
-    end
-
-    currentMap = mapID
-    local rotation = C_CVar.GetCVar("rotateMinimap")
-
-    rotate = readable(rotation) and rotation == "1"
-    local haveNodes = currentMap and addon.db.nodes[currentMap]
-    local display = haveNodes and addon.settings.minimap ~= false and overlay:IsVisible()
-    local trackingActive = tracking.MINING or tracking.HERBALISM
-    local routeActive = trackingActive and ((haveNodes and addon.settings.recentMinutes ~= 0)
-        or (not instance and addon.settings.trail ~= false))
-    local active = currentMap and (display or routeActive)
-    local interval = active and (instance and 1 or (display and 0.05 or 0.2)) or nil
-
-    if ticker and tickerInterval ~= interval then
-        ticker:Cancel()
-        ticker = nil
-    end
-
-    if not display or not active then
-        clearMini()
-    end
-
-    if active then
-        if not ticker then
-            ticker = C_Timer.NewTicker(interval, drawMini)
-            tickerInterval = interval
-        end
-
-        drawMini()
-    end
 end
 
 local provider
@@ -663,12 +611,10 @@ end
 
 local function refreshWorldTicker()
     local interval
+    local refreshPins = (tracking.MINING or tracking.HERBALISM) and activeWorld > 0 and addon.settings.recentMinutes ~= 0
 
-    if tracking.MINING or tracking.HERBALISM then
-        if (activeWorld > 0 and addon.settings.recentMinutes ~= 0) or (not instance and addon.settings.trail ~= false) then
-            interval = instance and 3 or 1
-        end
-
+    if trailActive or refreshPins then
+        interval = instance and 3 or 1
     elseif activeBreadcrumbs > 0 then
         interval = 5
     end
@@ -683,6 +629,76 @@ local function refreshWorldTicker()
     end
 
     worldInterval = interval
+end
+
+local function isCityMap(mapID)
+    while number(mapID) and mapID > 0 do
+        if C_Map.IsCityMap(mapID) then
+            return true
+        end
+
+        local info = C_Map.GetMapInfo(mapID)
+        mapID = info and info.parentMapID
+    end
+
+    return false
+end
+
+function addon.refreshMinimap()
+    local _, instanceType = IsInInstance()
+
+    instance = instanceType == "party" or instanceType == "raid"
+    battleground = instanceType == "pvp"
+    local mapID = not battleground and C_Map.GetBestMapForUnit("player")
+
+    if not number(mapID) or mapID <= 0 then
+        mapID = nil
+    end
+
+    if mapID ~= currentMap then
+        clearMini()
+        cityMap = isCityMap(mapID)
+        routeX, trailX, trailSecond = nil, nil, nil
+        if mapID and routeHoldMap ~= mapID then
+            routeHoldMap = nil
+        end
+    end
+
+    currentMap = mapID
+    local rotation = C_CVar.GetCVar("rotateMinimap")
+
+    rotate = readable(rotation) and rotation == "1"
+    local haveNodes = currentMap and addon.db.nodes[currentMap]
+    local display = haveNodes and addon.settings.minimap ~= false and overlay:IsVisible()
+    local trackingActive = tracking.MINING or tracking.HERBALISM
+    local wasTrailActive = trailActive
+    trailActive = currentMap ~= nil and trackingActive and not instance and not cityMap
+        and addon.settings.trail ~= false
+    local routeActive = trailActive or (trackingActive and haveNodes and addon.settings.recentMinutes ~= 0)
+    local active = currentMap and (display or routeActive)
+    local interval = active and (instance and 1 or (display and 0.05 or 0.2)) or nil
+
+    if ticker and tickerInterval ~= interval then
+        ticker:Cancel()
+        ticker = nil
+    end
+
+    if not display or not active then
+        clearMini()
+    end
+
+    if active then
+        if not ticker then
+            ticker = C_Timer.NewTicker(interval, drawMini)
+            tickerInterval = interval
+        end
+
+        drawMini()
+    end
+
+    if wasTrailActive ~= trailActive and worldEntries then
+        refreshWorldTicker()
+    end
 end
 
 function addon.attachWorldMap()
@@ -735,7 +751,7 @@ function addon.attachWorldMap()
         self:RemoveAllData()
         local map = self:GetMap()
 
-        if not map:IsShown() or addon.settings.world == false then
+        if battleground or not map:IsShown() or addon.settings.world == false then
             return
         end
 
@@ -762,7 +778,7 @@ function addon.attachWorldMap()
             end
 
             for _, node in ipairs(nodes) do
-                if addon.visible(node.kind) then
+                if visible(node.kind) then
                     worldEntries[#worldEntries + 1] = {
                         node = node, x = left + node.x * spanX, y = top + node.y * spanY, size = size,
                     }
