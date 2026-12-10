@@ -20,7 +20,7 @@ local resources = {
     MINING = {
         [2770] = true, [2771] = true, [2772] = true, [2775] = true, [2776] = true,
         [3340] = true, [3858] = true, [4278] = true, [5833] = true, [7911] = true,
-        [10620] = true, [11370] = true,
+        [10620] = true, [11370] = true, [248815] = true,
     },
     HERBALISM = {
         [765] = true, [785] = true, [2447] = true, [2449] = true, [2450] = true,
