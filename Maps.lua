@@ -631,9 +631,19 @@ local function refreshWorldTicker()
     worldInterval = interval
 end
 
+-- Forever's capital maps can lack the IsCityMap flag.
+local capitalMaps = {
+    [1453] = true, -- Stormwind City
+    [1454] = true, -- Orgrimmar
+    [1455] = true, -- Ironforge
+    [1456] = true, -- Thunder Bluff
+    [1457] = true, -- Darnassus
+    [1458] = true, -- Undercity
+}
+
 local function isCityMap(mapID)
     while number(mapID) and mapID > 0 do
-        if C_Map.IsCityMap(mapID) then
+        if capitalMaps[mapID] or C_Map.IsCityMap(mapID) then
             return true
         end
 
