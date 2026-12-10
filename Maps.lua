@@ -673,7 +673,7 @@ function addon.refreshMinimap()
     local trackingActive = tracking.MINING or tracking.HERBALISM
     local wasTrailActive = trailActive
     trailActive = currentMap ~= nil and trackingActive and not instance and not cityMap
-        and addon.settings.trail ~= false and not UnitOnTaxi("player")
+        and addon.settings.trail ~= false
     local routeActive = trailActive or (trackingActive and haveNodes and addon.settings.recentMinutes ~= 0)
     local active = currentMap and (display or routeActive)
     local interval = active and (instance and 1 or (display and 0.05 or 0.2)) or nil

@@ -404,11 +404,6 @@ frame:SetScript("OnEvent", function(_, event, unit, a, b, c)
             addon.refreshRouteTracking()
         end
 
-    elseif event == "PLAYER_CONTROL_LOST" or event == "PLAYER_CONTROL_GAINED" then
-        if addon.active then
-            C_Timer.After(0, addon.refreshMinimap)
-        end
-
     elseif event == "ZONE_CHANGED" or event == "ZONE_CHANGED_INDOORS" or event == "ZONE_CHANGED_NEW_AREA"
         or (event == "CVAR_UPDATE" and unit == "rotateMinimap") then
         if addon.active then
@@ -444,8 +439,6 @@ for _, event in ipairs({
     "ADDON_LOADED",
     "PLAYER_LOGIN",
     "PLAYER_ENTERING_WORLD",
-    "PLAYER_CONTROL_LOST",
-    "PLAYER_CONTROL_GAINED",
     "ZONE_CHANGED",
     "ZONE_CHANGED_INDOORS",
     "ZONE_CHANGED_NEW_AREA",
