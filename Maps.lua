@@ -4,6 +4,7 @@ local style = addon.styles
 local tracking = addon.tracking
 local texturePath = "Interface\\AddOns\\TeddiGatherer\\"
 local miniSize = 14
+local untappedColor = { 0.76, 0.46, 1 }
 
 local gatheringSkillLines = {
     [182] = "HERBALISM",
@@ -54,10 +55,12 @@ local function paint(texture, node, opacity, recent)
     local look = style[node.kind]
 
     texture:SetTexture(texturePath .. look[2])
-    local strength = (node.gathered or 0) > 0 and 1 or 0.72
+    local strength = (node.untapped or (node.gathered or 0) > 0) and 1 or 0.72
     local red, green, blue = look[3], look[4], look[5]
 
-    if recent then
+    if node.untapped then
+        red, green, blue = unpack(untappedColor)
+    elseif recent then
         local gray = 0.54
 
         red, green, blue = gray + red * 0.12, gray + green * 0.12, gray + blue * 0.12
@@ -185,7 +188,7 @@ local function clearMini()
 end
 
 local function markPassed(node, east, north)
-    if not tracking[node.kind] then
+    if node.untapped or not tracking[node.kind] then
         return
     end
 
@@ -379,12 +382,18 @@ end
 local function tooltip(pin)
     local node = pin.node
     local minedCount = pin.minedCount or 0
+    local members = pin.group.members
+    local grouped = #members > 1
+    local title = grouped and string.format("%d %s locations", #members, style[node.kind][1]:lower()) or nodeName(node)
 
     GameTooltip:SetOwner(pin, "ANCHOR_RIGHT")
-    local members = pin.group.members
+    GameTooltip:SetText(title)
 
-    if #members > 1 then
-        GameTooltip:SetText(string.format("%d %s locations", #members, style[node.kind][1]:lower()))
+    if node.untapped then
+        GameTooltip:AddLine("Untapped — gathering skill required", unpack(untappedColor))
+    end
+
+    if grouped then
         for i = 1, math.min(#members, 5) do
             GameTooltip:AddLine(nodeName(members[i].node), 0.8, 0.8, 0.8)
         end
@@ -402,10 +411,15 @@ local function tooltip(pin)
         return
     end
 
-    GameTooltip:SetText(nodeName(node))
-    local count = node.gathered or 0
+    if node.untapped then
+        if not node.exact then
+            GameTooltip:AddLine("Approximate location", 0.7, 0.7, 0.7)
+        end
+    else
+        local count = node.gathered or 0
 
-    GameTooltip:AddLine(count > 0 and string.format("Recorded gathers: %d", count) or "Recorded sighting", 0.8, 0.8, 0.8)
+        GameTooltip:AddLine(count > 0 and string.format("Recorded gathers: %d", count) or "Recorded sighting", 0.8, 0.8, 0.8)
+    end
 
     if minedCount > 0 then
         GameTooltip:AddLine("Recently mined on this layer", 0.95, 0.73, 0.38)
@@ -611,7 +625,7 @@ local function collectZoneStats(nodes, showBonusDrops)
     for _, node in ipairs(nodes) do
         local byKey = byKind[node.kind]
 
-        if byKey and worldVisible(node.kind) then
+        if byKey and not node.untapped and worldVisible(node.kind) then
             local key = node.itemID or node.material or node.name or false
             local material = byKey[key]
             local gathered = node.gathered or 0
@@ -929,7 +943,9 @@ local function groupsAtScale(scale)
 
                     if bucket then
                         for _, candidate in ipairs(bucket) do
-                            if candidate.kind == entry.node.kind then
+                            local node = candidate.members[1].node
+
+                            if node.kind == entry.node.kind and node.untapped == entry.node.untapped then
                                 local east, south = sx - candidate.sx, sy - candidate.sy
                                 local distance = east * east + south * south
 
@@ -947,7 +963,7 @@ local function groupsAtScale(scale)
             group.members[#group.members + 1] = entry
             group.sumX, group.sumY = group.sumX + entry.x, group.sumY + entry.y
         else
-            group = { kind = entry.node.kind, sx = sx, sy = sy, sumX = entry.x, sumY = entry.y, members = { entry } }
+            group = { sx = sx, sy = sy, sumX = entry.x, sumY = entry.y, members = { entry } }
             groups[#groups + 1] = group
             local key = row * cellStride + col
 

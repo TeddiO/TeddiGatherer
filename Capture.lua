@@ -80,7 +80,7 @@ local function inBattleground()
     return select(2, IsInInstance()) == "pvp"
 end
 
-local function start(guid, spellID)
+local function start(guid, spellID, target)
     if inBattleground() then
         return
     end
@@ -100,44 +100,122 @@ local function start(guid, spellID)
     local x, y = addon.playerPosition(mapID)
 
     if x then
+        local name = readable(target) and type(target) == "string" and target ~= "" and target or nil
         debugLog("Tracking %s cast (spell %d, map %d).", kind, spellID, mapID)
 
-        return { guid = guid, mapID = mapID, x = x, y = y, at = GetTime(), kind = kind }
+        return { guid = guid, mapID = mapID, x = x, y = y, at = GetTime(), kind = kind, name = name }
     end
 end
 
--- A vignette with the same object GUID can supply the vein's position directly.
-local function locateSource(source, mapID)
-    if not source or not C_VignetteInfo then
-        return
-    end
-
-    local vignettes = C_VignetteInfo.GetVignettes()
+local function locateSource(source, mapID, name, playerX, playerY)
+    local vignettes = C_VignetteInfo and (source or name) and C_VignetteInfo.GetVignettes()
 
     if not readable(vignettes) or not vignettes then
         return
     end
 
+    local width, height
+
+    if not source then
+        width, height = addon.mapSize(mapID)
+        if not width then
+            return
+        end
+    end
+
+    local found, foundGUID
+
     for _, guid in ipairs(vignettes) do
-        if readable(guid) then
-            local info = C_VignetteInfo.GetVignetteInfo(guid)
+        local info = readable(guid) and C_VignetteInfo.GetVignetteInfo(guid)
 
-            if readable(info) and info and readable(info.objectGUID) and info.objectGUID == source then
-                local pos = C_VignetteInfo.GetVignettePosition(guid, mapID)
+        if readable(info) and info then
+            local vignetteName = readable(info.name) and info.name or nil
+            local objectGUID = readable(info.objectGUID) and info.objectGUID or nil
+            local matches = (source and objectGUID == source) or (width and vignetteName == name)
+            local pos = matches and C_VignetteInfo.GetVignettePosition(guid, mapID)
 
-                if readable(pos) and pos and addon.validPosition(pos.x, pos.y) then
-                    local name = readable(info.name) and info.name or nil
+            if readable(pos) and pos and addon.validPosition(pos.x, pos.y) then
+                if source then
+                    return pos.x, pos.y, vignetteName
+                end
 
-                    return pos.x, pos.y, name
+                -- A name alone identifies the node only if there's one nearby match.
+                local east, south = (pos.x - playerX) * width, (pos.y - playerY) * height
+
+                if east * east + south * south <= 11 * 11 then
+                    if found then
+                        return
+                    end
+
+                    found, foundGUID = pos, objectGUID
                 end
             end
         end
+    end
+
+    if found then
+        return found.x, found.y, name, foundGUID
     end
 end
 
 local function gameObjectID(guid)
     if readable(guid) and type(guid) == "string" then
         return tonumber(guid:match("^GameObject%-%d+%-%d+%-%d+%-%d+%-(%d+)%-"))
+    end
+end
+
+local function recordBlockedGather(errorID, message)
+    if not addon.active or not number(errorID) or not readable(message) or type(message) ~= "string"
+        or not GetGameMessageInfo or not C_TooltipInfo or not C_TooltipInfo.GetWorldCursor or inBattleground() then
+        return
+    end
+
+    local errorName = GetGameMessageInfo(errorID)
+
+    if not readable(errorName)
+        or (errorName ~= "ERR_USE_LOCKED_WITH_SPELL_KNOWN_SI" and errorName ~= "ERR_USE_LOCKED_WITH_SPELL_S") then
+        return
+    end
+
+    local kind
+
+    if message:find("Mining", 1, true) then
+        kind = "MINING"
+    elseif message:find("Herbalism", 1, true) or message:find("Herb Gathering", 1, true) then
+        kind = "HERBALISM"
+    else
+        return
+    end
+
+    local data = C_TooltipInfo.GetWorldCursor()
+
+    if not readable(data) or not data or not readable(data.type) or data.type ~= Enum.TooltipDataType.Object
+        or not readable(data.lines) or not data.lines then
+        return
+    end
+
+    local title = data.lines[1]
+    local name = readable(title) and title and title.leftText
+
+    if not readable(name) or type(name) ~= "string" or name == "" then
+        return
+    end
+
+    local mapID = C_Map.GetBestMapForUnit("player")
+
+    if not number(mapID) or mapID <= 0 then
+        return
+    end
+
+    local x, y = addon.playerPosition(mapID)
+
+    if x then
+        local objectID = gameObjectID(data.guid)
+        local nodeX, nodeY, _, source = locateSource(objectID and data.guid, mapID, name, x, y)
+
+        addon.record(mapID, nodeX or x, nodeY or y, kind, objectID or gameObjectID(source), nodeX ~= nil, name)
+        debugLog("Recorded blocked %s attempt at %s on map %d.", kind, name, mapID)
+        addon.refreshMaps()
     end
 end
 
@@ -191,23 +269,12 @@ local function commit()
         end
     end
 
-    local source = cast.loot.source
+    local loot = cast.loot
+    local source = loot.source
     local priorNode = source and source == lastSource and mapID == lastMap and lastNode or nil
-    local objectID = gameObjectID(source)
 
-    lastNode = addon.record(
-        mapID,
-        cast.loot.x or cast.x,
-        cast.loot.y or cast.y,
-        cast.kind,
-        cast.loot.itemID,
-        objectID,
-        cast.loot.x ~= nil,
-        cast.loot.name,
-        priorNode,
-        cast.loot.bonusDrops,
-        cast.loot.observedPrimary
-    )
+    lastNode = addon.record(mapID, loot.x or cast.x, loot.y or cast.y, cast.kind,
+        gameObjectID(source), loot.x ~= nil, loot.name or cast.name, loot, priorNode)
     lastSource, lastMap = source, mapID
 
     debugLog("Recorded %s gather on map %d.", cast.kind, mapID)
@@ -596,9 +663,12 @@ frame:SetScript("OnEvent", function(_, event, unit, a, b, c)
 
         loot()
 
+    elseif event == "UI_ERROR_MESSAGE" then
+        recordBlockedGather(unit, a)
+
     elseif readable(unit) and unit == "player" then
         if event == "UNIT_SPELLCAST_SENT" then
-            pending = readable(b) and type(b) == "string" and start(b, c) or nil
+            pending = readable(b) and type(b) == "string" and start(b, c, a) or nil
         elseif readable(a) and type(a) == "string" then
             if event == "UNIT_SPELLCAST_SUCCEEDED" and a ~= completed then
                 if not pending or pending.guid ~= a then
@@ -628,6 +698,7 @@ for _, event in ipairs({
     "CVAR_UPDATE",
     "LOOT_READY",
     "LOOT_OPENED",
+    "UI_ERROR_MESSAGE",
     "UNIT_SPELLCAST_SENT",
     "MINIMAP_UPDATE_TRACKING",
     "SKILL_LINES_CHANGED",
