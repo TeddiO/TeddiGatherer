@@ -179,7 +179,7 @@ function addon.initialize()
 end
 
 function addon.recent(node, now)
-    if not addon.tracking[node.kind] then
+    if node.untapped or not addon.tracking[node.kind] then
         return false
     end
 
@@ -324,14 +324,18 @@ local function recordLootSample(totals, bonusDrops)
     end
 end
 
-function addon.record(mapID, x, y, kind, itemID, objectID, exact, name, priorNode, bonusDrops, observedPrimary)
+function addon.record(mapID, x, y, kind, objectID, exact, name, loot, priorNode)
+    local itemID = loot and loot.itemID
     local width, height = addon.mapSize(mapID)
     local best, bestDistance = priorNode, math.huge
 
     if not best and width then
         addon.nearby(mapID, x, y, width, height, 11, function(node, _, _, distance)
-            local matches = node.kind == kind and (not objectID or not node.objectID or node.objectID == objectID)
-                and (not itemID or not node.itemID or node.itemID == itemID or (objectID and objectID == node.objectID))
+            local sameObject = objectID and objectID == node.objectID
+            local matches = node.kind == kind and (not objectID or not node.objectID or sameObject)
+                and (not itemID or not node.itemID or node.itemID == itemID or sameObject)
+                and (sameObject or (loot and not node.untapped) or not name or not node.name
+                    or name:lower() == node.name:lower())
 
             if matches and distance < bestDistance and (not exact or not node.exact or distance <= 16) then
                 best, bestDistance = node, distance
@@ -351,12 +355,21 @@ function addon.record(mapID, x, y, kind, itemID, objectID, exact, name, priorNod
     best.itemID = best.itemID or itemID
     best.objectID = best.objectID or objectID
     best.name = best.name or name
+    addon.revision = addon.revision + 1
+    if not loot then
+        best.untapped = (best.gathered or 0) == 0 or nil
+        return best
+    end
+
+    best.untapped = nil
     best.gathered = (best.gathered or 0) + 1
     best.lastGather = GetServerTime()
 
     if kind == "MINING" then
         addon.mined[best.id] = best.lastGather
     end
+
+    local bonusDrops, observedPrimary = loot.bonusDrops, loot.observedPrimary
 
     if bonusDrops then
         includeLegacyLootByPrimary(best)
@@ -380,6 +393,5 @@ function addon.record(mapID, x, y, kind, itemID, objectID, exact, name, priorNod
         addon.visits[best.id] = best.lastGather
     end
 
-    addon.revision = addon.revision + 1
     return best
 end

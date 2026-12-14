@@ -10,6 +10,7 @@ This is a straight up gatherer tracker that aims to be as efficient as possible.
 
 - Minimal icons on minimap for node locations.
 - Node recording & tracking on map and minimap. 
+- Purple untapped pins on the minimap and zone map after a mining or herbalism attempt is blocked by a skill requirement. The pin uses your position if the game does not provide the node's coordinates, and becomes a regular pin after the first successful gather.
 - Checkmark on the map to highlight a recently gathered node.
 - Breadcrumb trail on zone maps for tracking where you've been.
 - Tracked icons on the minimap will fade as you run past them.
