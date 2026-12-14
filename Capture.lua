@@ -164,11 +164,6 @@ local function gameObjectID(guid)
     end
 end
 
-local skillSpells = {
-    [2575] = "MINING", [471013] = "MINING",
-    [2366] = "HERBALISM", [471022] = "HERBALISM", [170691] = "HERBALISM",
-}
-
 local function recordBlockedGather(errorID, message)
     if not addon.active or not number(errorID) or not readable(message) or type(message) ~= "string"
         or not GetGameMessageInfo or not C_TooltipInfo or not C_TooltipInfo.GetWorldCursor or inBattleground() then
@@ -184,16 +179,11 @@ local function recordBlockedGather(errorID, message)
 
     local kind
 
-    for spellID, gatheringKind in pairs(skillSpells) do
-        local skill = C_Spell.GetSpellName(spellID)
-
-        if readable(skill) and skill and skill ~= "" and message:find(skill, 1, true) then
-            kind = gatheringKind
-            break
-        end
-    end
-
-    if not kind then
+    if message:find("Mining", 1, true) then
+        kind = "MINING"
+    elseif message:find("Herbalism", 1, true) or message:find("Herb Gathering", 1, true) then
+        kind = "HERBALISM"
+    else
         return
     end
 
