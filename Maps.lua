@@ -379,6 +379,14 @@ local function nodeName(node)
     return node.name or itemName or (node.material and node.material:gsub("_", " ")) or style[node.kind][1]
 end
 
+local function lastGathered(node)
+    if number(node.lastGather) and node.lastGather > 0 then
+        return date("%d/%m/%y %H:%M", node.lastGather)
+    end
+
+    return "Unknown"
+end
+
 local function tooltip(pin)
     local node = pin.node
     local minedCount = pin.minedCount or 0
@@ -394,8 +402,11 @@ local function tooltip(pin)
     end
 
     if grouped then
+        GameTooltip:AddDoubleLine("Node", "Last gathered", 0.7, 0.7, 0.7, 0.7, 0.7, 0.7)
         for i = 1, math.min(#members, 5) do
-            GameTooltip:AddLine(nodeName(members[i].node), 0.8, 0.8, 0.8)
+            local member = members[i].node
+
+            GameTooltip:AddDoubleLine(nodeName(member), lastGathered(member), 0.8, 0.8, 0.8, 0.8, 0.8, 0.8)
         end
 
         if #members > 5 then
@@ -420,6 +431,8 @@ local function tooltip(pin)
 
         GameTooltip:AddLine(count > 0 and string.format("Recorded gathers: %d", count) or "Recorded sighting", 0.8, 0.8, 0.8)
     end
+
+    GameTooltip:AddLine("Last gathered: " .. lastGathered(node), 0.8, 0.8, 0.8)
 
     if minedCount > 0 then
         GameTooltip:AddLine("Recently mined on this layer", 0.95, 0.73, 0.38)
