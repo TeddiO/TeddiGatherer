@@ -10,13 +10,14 @@ This is a straight up gatherer tracker that aims to be as efficient as possible.
 
 - Minimal icons on minimap for node locations.
 - Node recording & tracking on map and minimap. 
-- Purple untapped pins on the minimap and zone map after a mining or herbalism attempt is blocked by a skill requirement. The pin uses your position if the game does not provide the node's coordinates, and becomes a regular pin after the first successful gather.
+- Untapped pins are shown in purple if you've clicked them, but were unable to gather them (typically due to skill requirements).
 - Checkmark on the map to highlight a recently gathered node.
 - Breadcrumb trail on zone maps for tracking where you've been.
 - Tracked icons on the minimap will fade as you run past them.
 - Layer support: Swap layer, reset the fading of passed nodes & breadcrumbing.
 - Node cluster grouping: On the map, nodes that are clustered together will be visually grouped for easier identification including a number.
 - Continent and zone stats for herbs, ores & bonus drops.
+- Versioned import/export strings for sharing all saved locations or selected continents and zones, with optional gathering statistics.
 - When dead or tracking is disabled, breadcrumbing / node fading will pause.
 - Reduced frequency updating when in instances.
 
@@ -54,6 +55,7 @@ Couldn't seem to get their positions working reliably (I couldn't get their co-o
 | `/tg opacity <10–100>` | Set pin opacity as a percentage. |
 | `/tg recent <0–60>` | Set how many minutes recently passed pins stay gray. Use `0` to turn fading off. |
 | `/tg mined <0–60>` | Set how many minutes amber mining checkmarks stay visible. Use `0` to hide them. |
-| `/tg import` | Import saved node locations from Gatherer. Gatherer must be loaded for that login. |
+| `/tg import` | Paste a TeddiGatherer export string and preview new, updated and duplicate locations before importing. |
+| `/tg export` | Export all saved locations or select specific continents and zones. Optionally include gathering statistics. |
 | `/tg status` | Show saved node, visible pin, and breadcrumb counts. |
 | `/tg debug` | Toggle debug messages until reload or logout. |
