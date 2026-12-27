@@ -401,7 +401,8 @@ local commandHelp = {
     { "/tg opacity <10–100>", "Set pin opacity in percent" },
     { "/tg recent <0–60>", "Set gray pin duration in minutes (0 turns it off)" },
     { "/tg mined <0–60>", "Set amber checkmark duration in minutes (0 turns it off)" },
-    { "/tg import", "Import locations from Gatherer" },
+    { "/tg import", "Import a TeddiGatherer export string" },
+    { "/tg export", "Export locations and optional gathering statistics" },
     { "/tg status", "Show saved location and visible pin counts" },
     { "/tg debug", "Toggle debug messages for this UI session" },
 }
@@ -421,13 +422,9 @@ local function command(message)
 
         return
 
-    elseif verb == "import" then
-        local added = addon.import(GathererDB)
-
-        print(
-            added and ("TeddiGatherer imported " .. added .. " new Gatherer locations.")
-                or "Enable Gatherer for this login to import its latest saved locations."
-        )
+    elseif verb == "import" or verb == "export" then
+        addon.showTransfer(verb)
+        return
 
     elseif verb == "trail" and arg ~= "" then
         local minutes = tonumber(arg)
@@ -593,19 +590,12 @@ frame:SetScript("OnEvent", function(_, event, unit, a, b, c)
             SLASH_TEDDIGATHERER1 = "/tg"
             SLASH_TEDDIGATHERER2 = "/teddigatherer"
             SlashCmdList.TEDDIGATHERER = command
-        elseif unit == "Gatherer" and addon.db then
-            addon.import(GathererDB)
-            if addon.active then
-                addon.refreshMaps()
-            end
-
         elseif unit == "Blizzard_WorldMap" and addon.active then
             addon.attachWorldMap()
         end
 
     elseif event == "PLAYER_LOGIN" then
         restoreSparkleSettings()
-        addon.import(GathererDB)
         addon.active = true
         addon.initializeMaps()
 

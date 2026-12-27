@@ -153,7 +153,6 @@ function addon.initialize()
     local db = TeddiGathererDB
 
     db.nodes = db.nodes or {}
-    db.imported = db.imported or {}
     db.settings = db.settings or {}
     db.nextID = db.nextID or 1
     TeddiGathererRouteDB = TeddiGathererRouteDB or {}
@@ -230,8 +229,8 @@ local function getGrid(mapID, width, height)
     return grid
 end
 
-function addon.nearby(mapID, x, y, width, height, radius, visit)
-    local grid = getGrid(mapID, width, height)
+local function nearbyGrid(grid, x, y, radius, visit)
+    local width, height = grid.width, grid.height
     local east, south = x * width, y * height
     local radiusSquared = radius * radius
 
@@ -257,6 +256,10 @@ function addon.nearby(mapID, x, y, width, height, radius, visit)
     end
 end
 
+function addon.nearby(mapID, x, y, width, height, radius, visit)
+    nearbyGrid(getGrid(mapID, width, height), x, y, radius, visit)
+end
+
 local function addNode(mapID, node)
     node.id = addon.db.nextID
     addon.db.nextID = node.id + 1
@@ -271,45 +274,174 @@ local function addNode(mapID, node)
     end
 end
 
-function addon.import(source)
-    if type(source) ~= "table" or type(source.nodes) ~= "table" then
-        return
+local function copyNode(node)
+    local copy = {}
+
+    for key, value in pairs(node) do
+        copy[key] = value
     end
 
-    local added = 0
+    return copy
+end
 
-    for mapKey, nodes in pairs(source.nodes) do
-        local mapID = tonumber(mapKey)
+local function removeIndexedNode(grid, node)
+    local column = floor(node.x * grid.width / cellSize)
+    local row = floor(node.y * grid.height / cellSize)
+    local bucket = grid[column][row]
 
-        if number(mapID) and mapID > 0 and type(nodes) == "table" then
-            for _, old in ipairs(nodes) do
-                if type(old) == "table" and addon.styles[old.professionType] and validPosition(old.x, old.y) then
-                    local key = number(old.id) and tostring(old.id)
-                        or string.format("%d/%s/%.8f/%.8f", mapID, old.professionType, old.x, old.y)
+    for i, entry in ipairs(bucket) do
+        if entry == node then
+            bucket[i] = bucket[#bucket]
+            bucket[#bucket] = nil
+            return
+        end
+    end
+end
 
-                    if not addon.db.imported[key] then
-                        local node = {
-                            x = old.x, y = old.y, kind = old.professionType,
-                            itemID = tonumber(old.materialItemID), material = old.materialKey,
-                            gathered = tonumber(old.gatherCount) or 0, lastGather = tonumber(old.lastSeen),
-                        }
+local locationFields = { "objectID", "itemID", "material", "name" }
+local statisticsFields = { "gathered", "lootSamples", "bonusDrops", "lootByPrimary" }
 
-                        normalizePrimaryItem(node)
-                        addNode(mapID, node)
+local function sameLocationType(node, incoming)
+    if node.kind ~= incoming.kind then
+        return false
+    end
 
-                        addon.db.imported[key] = true
-                        added = added + 1
-                    end
+    if node.objectID and incoming.objectID then
+        return node.objectID == incoming.objectID
+    end
+
+    if node.itemID and incoming.itemID then
+        return node.itemID == incoming.itemID
+    end
+
+    if node.material and incoming.material then
+        return node.material:lower() == incoming.material:lower()
+    end
+
+    return not node.name or not incoming.name or node.name:lower() == incoming.name:lower()
+end
+
+local function hasSamples(node)
+    return (node.gathered or 0) > 0 or (node.lootSamples or 0) > 0
+        or (node.bonusDrops and next(node.bonusDrops) ~= nil)
+        or (node.lootByPrimary and next(node.lootByPrimary) ~= nil)
+end
+
+local function mergeImportedNode(grid, node, incoming, includeStatistics)
+    local changed = false
+
+    if incoming.exact and not node.exact then
+        removeIndexedNode(grid, node)
+        node.x, node.y, node.exact = incoming.x, incoming.y, true
+        indexNode(grid, node)
+        changed = true
+    end
+
+    for _, key in ipairs(locationFields) do
+        if node[key] == nil and incoming[key] ~= nil then
+            node[key] = incoming[key]
+            changed = true
+        end
+    end
+
+    if includeStatistics then
+        -- Import a complete snapshot only if there are no local samples to preserve.
+        if not hasSamples(node) and hasSamples(incoming) then
+            for _, key in ipairs(statisticsFields) do
+                node[key] = incoming[key]
+            end
+
+            node.primaryLootMigrated = true
+            changed = true
+        end
+
+        if incoming.lastGather and incoming.lastGather > (node.lastGather or 0) then
+            node.lastGather = incoming.lastGather
+            changed = true
+        end
+    end
+
+    return changed
+end
+
+function addon.planImport(maps, includeStatistics)
+    local plan = { added = 0, updated = 0, duplicates = 0, changes = {}, revision = addon.revision }
+
+    for mapID, incomingNodes in pairs(maps) do
+        local ok, width, height = pcall(addon.mapSize, mapID)
+        if not ok then
+            width, height = nil, nil
+        end
+        local radius = width and 11 or 1
+        local grid = { width = width or 1000000, height = height or 1000000 }
+        local entries = {}
+
+        -- Work on copies so that the preview cannot mutate the live database.
+        for _, original in ipairs(addon.db.nodes[mapID] or {}) do
+            local node = copyNode(original)
+
+            entries[node] = { mapID = mapID, original = original, node = node }
+            indexNode(grid, node)
+        end
+
+        for _, incoming in ipairs(incomingNodes) do
+            local best, bestDistance = nil, math.huge
+
+            nearbyGrid(grid, incoming.x, incoming.y, radius, function(node, _, _, distance)
+                if sameLocationType(node, incoming) and distance < bestDistance
+                    and (not width or not incoming.exact or not node.exact or distance <= 16) then
+                    best, bestDistance = node, distance
                 end
+            end)
+
+            if best then
+                local entry = entries[best]
+
+                if mergeImportedNode(grid, best, incoming, includeStatistics) and not entry.changed then
+                    entry.changed = true
+                    plan.changes[#plan.changes + 1] = entry
+                    plan.updated = plan.updated + 1
+                else
+                    plan.duplicates = plan.duplicates + 1
+                end
+            else
+                local node = { x = incoming.x, y = incoming.y, kind = incoming.kind, exact = incoming.exact }
+                local entry = { mapID = mapID, node = node, changed = true }
+
+                indexNode(grid, node)
+                mergeImportedNode(grid, node, incoming, includeStatistics)
+                entries[node] = entry
+                plan.changes[#plan.changes + 1] = entry
+                plan.added = plan.added + 1
             end
         end
     end
 
-    if added > 0 then
+    return plan
+end
+
+function addon.applyImport(plan)
+    if plan.revision ~= addon.revision then
+        return false
+    end
+
+    for _, entry in ipairs(plan.changes) do
+        if entry.original then
+            for key, value in pairs(entry.node) do
+                entry.original[key] = value
+            end
+        else
+            addNode(entry.mapID, entry.node)
+        end
+
+        grids[entry.mapID] = nil
+    end
+
+    if #plan.changes > 0 then
         addon.revision = addon.revision + 1
     end
 
-    return added
+    return true
 end
 
 local function recordLootSample(totals, bonusDrops)
